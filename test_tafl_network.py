@@ -359,8 +359,9 @@ def test_run_configs():
 
 
 def test_training_end_to_end():
-    """A very short run of the full pipeline (self-play with reach planes, training, gating,
-    checkpoint) with a line-block network, then loading the checkpoint back and exporting it."""
+    """A very short run of the full pipeline (self-play with reach planes, training, evaluation
+    against earlier checkpoints, checkpoint) with a line-block network, then loading the checkpoint
+    back and exporting it."""
     from train import train
     from convert_to_onnx import export_to_onnx
     original_compile = torch.compile
@@ -379,7 +380,7 @@ def test_training_end_to_end():
                 "evaluation.eval_mcts_sims_attacker=2", "evaluation.eval_mcts_sims_defender=2",
                 "evaluation.eval_vs_random_games=1", "evaluation.eval_vs_random_frequency=1",
                 "system.num_workers=1", f"system.checkpoint_dir={tmp}", "system.temp_dir=null"])
-            network, best, history = train(config)
+            network, history = train(config)
             assert os.path.exists(os.path.join(tmp, "run_config.json"))
             with open(os.path.join(tmp, "run_config.json")) as f:
                 assert json.load(f) == config.to_dict()
@@ -392,7 +393,7 @@ def test_training_end_to_end():
             with open(os.path.join(tmp, "games.jsonl")) as f:
                 games = [json.loads(line) for line in f]
             types = [g["type"] for g in games]
-            assert types.count("selfplay") == 4 and {"vs_random", "vs_best"} <= set(types)
+            assert types.count("selfplay") == 4 and {"vs_random", "vs_old"} <= set(types)
             assert all(g["ending"] in ENDINGS and len(g["board"]) == 7 for g in games)
             assert all(g["network_side"] in ("attackers", "defenders")
                        for g in games if g["type"] != "selfplay")
@@ -407,16 +408,25 @@ def test_training_end_to_end():
             with torch.no_grad():
                 assert torch.allclose(loaded(x)[0], network.eval()(x)[0])
             export_to_onnx(loaded, os.path.join(tmp, "model.onnx"), 7, loaded.input_channels)
+            # Iteration 1 has no earlier checkpoint to play against, so the first evaluation is at 2
+            assert history["eval_iterations"] == [2], history["eval_iterations"]
+            (opponent, score, games), = history["eval_opponents"][0]
+            assert (opponent, games) == (1, 2) and 0 <= score <= 2
             # Resuming works and keeps the config file. With a growing gap between evaluations of
-            # int(0.5 x iteration), at least 1, they run at iterations 3 and 5 after 1 and 2.
+            # int(0.5 x iteration), at least 1, they run at iterations 3 and 5 after 2.
             history = train(apply_overrides(config, ["self_play.num_iterations=6",
                                                      "evaluation.eval_interval_growth=0.5"]),
-                            resume_from=path)[2]
+                            resume_from=path)[1]
             assert os.path.exists(os.path.join(tmp, "checkpoint_iter_6.pth"))
-            assert history["eval_iterations"] == [1, 2, 3, 5], history["eval_iterations"]
+            assert history["eval_iterations"] == [2, 3, 5], history["eval_iterations"]
+            assert [opponents[0][0] < i for i, opponents in
+                    zip(history["eval_iterations"], history["eval_opponents"])] == [True] * 3
+            assert all(np.isfinite(history["elo"]))
+            assert os.path.exists(os.path.join(tmp, "best_model.pth"))
     finally:
         torch.compile = original_compile
-    print("  end-to-end: self-play, training, gating, checkpoint, reload, ONNX export, resume")
+    print("  end-to-end: self-play, training, evaluation against earlier networks, checkpoint, "
+          "reload, ONNX export, resume")
     return True
 
 

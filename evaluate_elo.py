@@ -24,12 +24,14 @@ import json
 import numpy as np
 import torch
 from typing import List, Tuple, Optional
+import tempfile
 import time
 from scipy.optimize import minimize
 import multiprocessing as mp
 from functools import partial
 
 from agent import Agent
+from convert_to_onnx import OnnxNet, export_to_onnx
 from tafl import Tafl, get_rules
 from tafl_network import load_network
 
@@ -65,51 +67,36 @@ def extract_iteration_number(checkpoint_path: str) -> Optional[int]:
     return None
 
 
-def load_checkpoint(checkpoint_path: str, device: str = 'cpu'):
+def play_single_game(agent1_is_attacker: bool, rules, player1: tuple, player2: tuple,
+                     num_simulations: int, c_puct: float, temperature: float = 1.0,
+                     temperature_plies: int = 10, max_moves: int = 100,
+                     fpu_reduction: float = -0.5) -> int:
     """
-    Load a neural network from checkpoint. The architecture (and the input planes it expects)
-    is read from the checkpoint, so checkpoints of different architectures can be compared.
-
-    Returns:
-        (network, search_discount): the loaded network, and the MCTS discount it was trained with
-    """
-    network, checkpoint = load_network(checkpoint_path, device=device)
-    return network, checkpoint['config']['search_discount']
-
-
-def play_single_game(agent1_is_attacker: bool, rules, network1_path: str, network2_path: str,
-                    num_simulations: int, c_puct: float, device: str = 'cpu', temperature: float = 1.0,
-                    temperature_plies: int = 10, max_moves: int = 100) -> int:
-    """
-    Play a single game between two checkpoints (worker function for multiprocessing).
+    Play a single game between two networks (worker function for multiprocessing).
 
     Args:
         agent1_is_attacker: Whether agent1 plays as attacker (FIRST argument for partial)
         rules: the rule set (tafl.Rules)
-        network1_path: Path to first checkpoint
-        network2_path: Path to second checkpoint
+        player1, player2: (ONNX file, input planes (features.FeatureSpec), search discount) of the
+                          two networks, as play_match prepares them
         num_simulations: MCTS simulations per move
         c_puct: MCTS exploration constant
-        device: Device to use (cpu/cuda)
         temperature: Sampling temperature for the first temperature_plies plies, then 0. Without it
                      both agents are deterministic and every game with the same colours is identical.
         temperature_plies: Number of opening plies played with temperature
         max_moves: The game is a draw once this many plies have been played
+        fpu_reduction: MCTS first-play urgency (value of unvisited moves, relative to the parent)
 
     Returns:
         0 if agent1 wins, 1 if agent2 wins, 2 if draw
     """
-    # Load networks; each agent searches with the discount its network was trained with and builds
-    # the input planes its network expects (Agent takes them from network.feature_spec)
-    network1, search_discount1 = load_checkpoint(network1_path, device)
-    network2, search_discount2 = load_checkpoint(network2_path, device)
+    # Each agent builds the input planes its network expects and searches with the discount the
+    # network was trained with
+    agent1, agent2 = [Agent(OnnxNet(onnx_path), num_simulations=num_simulations, c_puct=c_puct,
+                            fpu_reduction=fpu_reduction, search_discount=search_discount,
+                            feature_spec=feature_spec)
+                      for onnx_path, feature_spec, search_discount in (player1, player2)]
 
-    # Create agents
-    agent1 = Agent(network1, num_simulations=num_simulations, c_puct=c_puct, device=device,
-                   search_discount=search_discount1)
-    agent2 = Agent(network2, num_simulations=num_simulations, c_puct=c_puct, device=device,
-                   search_discount=search_discount2)
-    
     # Set up agents based on colors
     if agent1_is_attacker:
         agents = [agent1, agent2]  # agent1 as attacker, agent2 as defender
@@ -149,12 +136,16 @@ def play_single_game(agent1_is_attacker: bool, rules, network1_path: str, networ
 
 
 def play_match(checkpoint1_path: str, checkpoint2_path: str, rules, num_simulations: int,
-              c_puct: float, num_games: int = 10, num_workers: int = 1, device: str = 'cpu',
+              c_puct: float, num_games: int = 10, num_workers: int = 1,
               temperature: float = 1.0, temperature_plies: int = 10,
-              max_moves: int = 100) -> Tuple[int, int, int]:
+              max_moves: int = 100, fpu_reduction: float = -0.5) -> Tuple[int, int, int]:
     """
     Play multiple games between two checkpoints, alternating colors.
     Uses multiprocessing to parallelize games.
+
+    The architecture and input planes of each network are read from its checkpoint, so checkpoints
+    of different architectures can be compared. The workers run the networks with ONNX Runtime,
+    which for one position per call is about 4 times faster than PyTorch.
 
     Args:
         checkpoint1_path: Path to first checkpoint
@@ -164,40 +155,36 @@ def play_match(checkpoint1_path: str, checkpoint2_path: str, rules, num_simulati
         c_puct: MCTS exploration constant
         num_games: Number of games to play (each agent plays num_games//2 as each color)
         num_workers: Number of parallel workers
-        device: Device to use (cpu/cuda)
-        temperature, temperature_plies, max_moves: see play_single_game
+        temperature, temperature_plies, max_moves, fpu_reduction: see play_single_game
 
     Returns:
         (checkpoint1_wins, checkpoint2_wins, draws)
     """
-    # Create list of games to play
-    game_configs = []
-    for i in range(num_games):
-        agent1_is_attacker = (i % 2 == 0)
-        game_configs.append(agent1_is_attacker)
-    
-    # Create worker function with fixed parameters
-    worker_func = partial(
-        play_single_game,
-        rules=rules,
-        network1_path=checkpoint1_path,
-        network2_path=checkpoint2_path,
-        num_simulations=num_simulations,
-        c_puct=c_puct,
-        device=device,
-        temperature=temperature,
-        temperature_plies=temperature_plies,
-        max_moves=max_moves
-    )
-    
-    # Play games in parallel
-    if num_workers > 1:
-        with mp.Pool(processes=num_workers) as pool:
-            results = pool.map(worker_func, game_configs)
-    else:
-        # Sequential execution for debugging
-        results = [worker_func(config) for config in game_configs]
-    
+    # Games with even index have checkpoint 1 as attacker
+    game_configs = [i % 2 == 0 for i in range(num_games)]
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        # Export each network once to an ONNX file that the workers load
+        players = []
+        for i, path in enumerate((checkpoint1_path, checkpoint2_path)):
+            network, checkpoint = load_network(path)
+            onnx_path = os.path.join(temp_dir, f"network{i}.onnx")
+            export_to_onnx(network, onnx_path, network.board_size, network.input_channels,
+                           verbose=False)
+            players.append((onnx_path, network.feature_spec,
+                            checkpoint['config']['search_discount']))
+
+        worker_func = partial(play_single_game, rules=rules, player1=players[0], player2=players[1],
+                              num_simulations=num_simulations, c_puct=c_puct,
+                              temperature=temperature, temperature_plies=temperature_plies,
+                              max_moves=max_moves, fpu_reduction=fpu_reduction)
+        if num_workers > 1:
+            with mp.Pool(processes=num_workers) as pool:
+                results = pool.map(worker_func, game_configs)
+        else:
+            # Sequential execution for debugging
+            results = [worker_func(config) for config in game_configs]
+
     # Count results
     checkpoint1_wins = results.count(0)
     checkpoint2_wins = results.count(1)
@@ -405,6 +392,9 @@ def main():
                        help="MCTS simulations per move (default: 200)")
     parser.add_argument("--c-puct", type=float, default=1.4,
                        help="MCTS exploration constant (default: 1.4)")
+    parser.add_argument("--fpu-reduction", type=float, default=-0.5,
+                       help="MCTS first-play urgency, the value of unvisited moves relative to the "
+                            "parent (default: -0.5)")
     
     # Match settings
     parser.add_argument("--num-games", type=int, default=20,
@@ -437,8 +427,6 @@ def main():
                             "(default: the draw limit of the training run)")
 
     # System settings
-    parser.add_argument("--device", type=str, default="cpu", choices=["cpu", "cuda"],
-                       help="Device to run on (default: cpu)")
     parser.add_argument("--resume", action="store_true",
                        help="Resume from existing results file if found")
     
@@ -498,7 +486,6 @@ def main():
     print(f"Opening temperature:   {args.temperature} for {args.temperature_plies} plies")
     print(f"Draw after:            {args.max_moves} plies")
     print(f"Parallel workers:      {args.num_workers}")
-    print(f"Device:                {args.device}")
     print("=" * 80)
     print()
     
@@ -572,10 +559,10 @@ def main():
                 c_puct=args.c_puct,
                 num_games=args.num_games,
                 num_workers=args.num_workers,
-                device=args.device,
                 temperature=args.temperature,
                 temperature_plies=args.temperature_plies,
-                max_moves=args.max_moves
+                max_moves=args.max_moves,
+                fpu_reduction=args.fpu_reduction
             )
             
             match_results_raw.append((i, j, wins1, wins2, draws))
@@ -616,4 +603,7 @@ def main():
 if __name__ == "__main__":
     # Required for multiprocessing on some platforms
     mp.set_start_method('spawn', force=True)
+    # One thread per worker process, since the workers already run in parallel. The workers inherit
+    # this before they import numpy and torch, which otherwise start one thread per CPU core.
+    os.environ['OMP_NUM_THREADS'] = '1'
     main()

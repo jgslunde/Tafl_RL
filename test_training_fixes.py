@@ -42,7 +42,8 @@ from tafl import ATTACKER, DEFENDER, EMPTY, ENDINGS, KING, RULESETS, Tafl, move_
 from tafl_network import TaflNet, move_index_tables
 from train import (augment_sample, symmetry_permutations, ReplayBuffer, SimulationBalancer,
                    TrainingConfig, generate_self_play_data, train_network, save_checkpoint,
-                   load_checkpoint, LOSS_KEYS, _play_self_play_game_worker, _stop_self_play)
+                   load_checkpoint, LOSS_KEYS, _play_self_play_game_worker, _stop_self_play,
+                   evaluate_vs_earlier, fit_elo_curve)
 
 # Brandubh without the throne and with a king captured by two attackers everywhere: the positions
 # of the tests below were written for these rules
@@ -581,7 +582,13 @@ def test_mixed_search_sizes():
 
     torch.compile, MCTS.search = (lambda model, **kwargs: model), recording_search
     try:
-        positions = generate_self_play_data(Agent(TaflNet(config.network, 7)), config)[0]
+        # The game is random (the workers seed themselves), and a short one may not use all three
+        # search sizes; then another game is played
+        for attempt in range(5):
+            searches.clear()
+            positions = generate_self_play_data(Agent(TaflNet(config.network, 7)), config)[0]
+            if len(searches) > 10 and {sims for sims, _, _ in searches} == {3, 5, 7}:
+                break
         values, winners, moves_left = positions[2], positions[3], positions[5]
         undiscounted = np.where(winners == -1, 0.5, 1.0)  # |value| of a draw or a decided game
         assert np.allclose(np.abs(values), undiscounted * 0.9 ** (moves_left - 1))
@@ -629,6 +636,60 @@ def test_self_play_reuses_tree():
     return True
 
 
+def test_self_play_vs_earlier():
+    """Games against earlier networks: the opponents come from the window, the newest network plays
+    both sides in turn, only its searches have noise, and only its moves are stored. With
+    reuse_tree each network continues from its own tree."""
+    import tempfile
+    import train
+    config = TrainingConfig()
+    config.num_games_per_iteration, config.num_workers, config.temp_dir = 4, 1, None
+    config.num_mcts_sims_attacker = config.num_mcts_sims_defender = 4
+    config.full_search_share, config.max_game_length, config.reuse_tree = 1.0, 30, True
+    config.old_opponent_share, config.old_opponent_window = 1.0, 3
+    config.network = NetworkConfig(channels=8, blocks=["line"])
+    events = []  # ('net', file) when a worker loads a network, ('search', file, noise, side, kept)
+    original_net, original_search = train.OnnxNet, MCTS.search
+
+    class RecordingNet(original_net):
+        def __init__(self, path):
+            super().__init__(path)
+            self.path = path
+            events.append(('net', path))
+
+    def recording_search(self, game, root=None, **kwargs):
+        events.append(('search', self.network.path, self.add_dirichlet_noise, game.current_player,
+                       root is not None))
+        return original_search(self, game, root=root, **kwargs)
+
+    train.OnnxNet, MCTS.search = RecordingNet, recording_search
+    try:
+        with tempfile.TemporaryDirectory() as checkpoint_dir:
+            config.checkpoint_dir = checkpoint_dir
+            for i in range(1, 6):
+                network = TaflNet(config.network, config.board_size)
+                save_checkpoint(network, torch.optim.AdamW(network.parameters()), i, config, {},
+                                f"checkpoint_iter_{i}.pth")
+            positions, games, _ = generate_self_play_data(Agent(network), config, iteration=6)
+    finally:
+        train.OnnxNet, MCTS.search = original_net, original_search
+    assert all(3 <= game['opponent'] <= 5 for game in games), games
+    assert [game['network_side'] for game in games] == ['attackers', 'defenders'] * 2
+    # Each game loads the newest network, then its opponent, then searches
+    starts = [k for k, event in enumerate(events) if event[0] == 'net'][::2]
+    noisy, kept = 0, set()
+    for start, end, game_idx in zip(starts, starts[1:] + [len(events)], range(4)):
+        newest = events[start][1]
+        for _, path, noise, side, reused in events[start + 2:end]:
+            assert noise == (path == newest) and (side == game_idx % 2) == (path == newest)
+            noisy += noise
+            kept.add((path == newest) if reused else None)
+    assert noisy <= len(positions[0]) <= noisy + 4  # plus a stored forced win at the end of a game
+    assert {True, False} <= kept, "both networks continue from their own trees"
+    print("  self-play vs earlier networks: opponents, sides, noise and stored moves")
+    return True
+
+
 def test_temperature_floor():
     """Without a floor, self-play samples moves only while the temperature schedule runs (here the
     first 2 plies) and plays the top move after that; with a floor it samples every move."""
@@ -642,8 +703,8 @@ def test_temperature_floor():
     original_compile, original_choice = torch.compile, np.random.choice
 
     def recording_choice(*args, **kwargs):
-        # Count only the move choices of the self-play worker in train.py
-        if sys._getframe(1).f_code.co_filename.endswith("train.py"):
+        # Count only the move choices of the self-play worker
+        if sys._getframe(1).f_code.co_name == "_play_self_play_game_worker":
             sampled.append(1)
         return original_choice(*args, **kwargs)
 
@@ -814,6 +875,71 @@ def test_gui_reads_checkpoint_settings():
     return True
 
 
+def test_evaluate_elo_match():
+    """evaluate_elo must play a match between checkpoints with different input planes, running the
+    networks with ONNX Runtime in worker processes and stopping games at the move limit."""
+    import os
+    import tempfile
+    from evaluate_elo import play_match
+    config = TrainingConfig()
+    config.checkpoint_dir = tempfile.mkdtemp()
+    for name, features in [('a.pth', FeatureSpec()), ('b.pth', FeatureSpec(constant_planes=True))]:
+        config.network = NetworkConfig(channels=8, blocks=["line"], features=features)
+        network = TaflNet(config.network, config.board_size)
+        save_checkpoint(network, torch.optim.AdamW(network.parameters()), 1, config, {}, name)
+    paths = [os.path.join(config.checkpoint_dir, name) for name in ('a.pth', 'b.pth')]
+    wins1, wins2, draws = play_match(*paths, RULESETS[config.ruleset], num_simulations=8,
+                                     c_puct=1.5, num_games=4, num_workers=2, max_moves=6,
+                                     fpu_reduction=-0.25)
+    assert wins1 + wins2 + draws == 4, "games missing"
+    print(f"  evaluate_elo: ONNX match between different input planes ({wins1}-{wins2}-{draws})")
+    return True
+
+
+def test_evaluate_vs_earlier():
+    """The evaluation must draw distinct opponents from the saved checkpoints inside the window,
+    give each the same number of games as attackers and as defenders, and run on several workers."""
+    import tempfile
+    config = TrainingConfig()
+    config.checkpoint_dir = tempfile.mkdtemp()
+    config.network = NetworkConfig(channels=8, blocks=["line"])
+    config.eval_games, config.eval_opponents, config.eval_window = 8, 2, 3
+    config.eval_mcts_sims_attacker = config.eval_mcts_sims_defender = 4
+    config.max_game_length, config.num_workers = 6, 2
+    for i in range(1, 6):
+        network = TaflNet(config.network, config.board_size)
+        save_checkpoint(network, torch.optim.AdamW(network.parameters()), i, config, {},
+                        f"checkpoint_iter_{i}.pth")
+    opponents, games = evaluate_vs_earlier(network, 6, config)
+    assert len(opponents) == 2 and len({i for i, _, _ in opponents}) == 2, opponents
+    assert all(3 <= i <= 5 and number == 4 and 0 <= score <= 4 for i, score, number in opponents)
+    for i, _, _ in opponents:
+        sides = [game['network_side'] for game in games if game['opponent'] == i]
+        assert sorted(sides) == ['attackers'] * 2 + ['defenders'] * 2, sides
+    print("  evaluation: distinct opponents from the window, both colours, parallel workers")
+    return True
+
+
+def test_fit_elo_curve():
+    """The ELO fitted to games against random earlier networks must follow the true ELO curve,
+    also with opponents between the evaluated iterations, and stay finite after all-win results."""
+    rng = np.random.default_rng(0)
+    true_elo = lambda t: 300 * np.log(t)
+    evaluations = []
+    for t in range(10, 1001, 10):
+        opponents = rng.choice(np.arange(max(1, t - 200), t), min(16, t - 1), replace=False)
+        expected = 1 / (1 + 10 ** (-(true_elo(t) - true_elo(opponents)) / 400))
+        evaluations.append((t, [[int(i), float(rng.binomial(8, p)), 8]
+                                for i, p in zip(opponents, expected)]))
+    elo = fit_elo_curve(evaluations)
+    for t in (200, 500, 1000):
+        error = (elo[t] - elo[100]) - (true_elo(t) - true_elo(100))
+        assert abs(error) < 100, (t, error)
+    assert np.isfinite(list(fit_elo_curve([(5, [[1, 4.0, 4]])]).values())).all()
+    print("  ELO fit: follows the true curve from games against random earlier networks")
+    return True
+
+
 if __name__ == "__main__":
     print("Testing training-pipeline fixes...")
     tests = [test_augmentation_consistent, test_from_game_matches_tracked_history,
@@ -824,10 +950,12 @@ if __name__ == "__main__":
              test_unarmed_king_does_not_capture, test_rollout_value_sign,
              test_load_compatible_keeps_player_plane, test_sim_balancer_band, test_replay_buffer_symmetries,
              test_train_network_small_buffers, test_ending_boost, test_self_play_targets, test_mixed_search_sizes,
-             test_self_play_reuses_tree, test_temperature_floor, test_self_play_stops_workers,
+             test_self_play_reuses_tree, test_self_play_vs_earlier, test_temperature_floor,
+             test_self_play_stops_workers,
              test_low_temperature_and_eval_mode,
              test_larger_board_networks, test_legal_move_cache,
-             test_checkpoint_save_and_resume_history, test_gui_reads_checkpoint_settings]
+             test_checkpoint_save_and_resume_history, test_gui_reads_checkpoint_settings,
+             test_evaluate_elo_match, test_evaluate_vs_earlier, test_fit_elo_curve]
     all_passed = True
     for test in tests:
         try:

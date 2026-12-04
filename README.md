@@ -71,7 +71,7 @@ Together they take a few minutes.
 | `tafl_network.py` | `TaflNet`, built from a `NetworkConfig`, and loading of checkpoints |
 | `mcts.py` | The tree search |
 | `agent.py` | Players built on the search, and `play_game` |
-| `train.py` | The training loop: self-play workers, replay buffer, training step, gating, checkpoints |
+| `train.py` | The training loop: self-play workers, replay buffer, training step, evaluation, checkpoints |
 | `run_config.py` | `TrainingConfig`, with every setting and its default, and the JSON format |
 | `run_training.py` | The command line for starting and resuming runs |
 | `convert_to_onnx.py` | Export to ONNX, and `OnnxNet`, which the self-play workers run |
@@ -90,7 +90,7 @@ Together they take a few minutes.
 ## One training iteration
 
 An iteration has four steps: self-play, training, an optional match against a random player,
-and the gating match against the best network so far. The log marks them `[1/4]` to `[4/4]`.
+and an evaluation against earlier networks. The log marks them `[1/4]` to `[4/4]`.
 
 ### Self-play
 
@@ -121,6 +121,13 @@ A game goes like this:
 
 A game ends by the rules, or as a draw after `max_game_length` plies (the `move_limit` ending).
 
+With `old_opponent_share` above 0, that share of the games is played against earlier networks
+instead of the newest one. Each iteration picks up to 16 saved checkpoints at random from the last
+`old_opponent_window` iterations, and the newest network plays each side in half of these games.
+Only the newest network's moves are stored, and only its searches get noise. The earlier network
+otherwise searches in the same way, and with `reuse_tree` each network keeps its own tree. These
+games keep the network from forgetting how to beat play it no longer meets in self-play.
+
 The search is AlphaZero's PUCT: a child's score is Q + c_puct · P · √N / (1 + n). A child that
 has not been visited yet gets the parent's value plus `fpu_reduction`; a negative value makes the
 search look deeper into the moves it already likes. `root_fpu_reduction` can set a different
@@ -133,7 +140,7 @@ Dirichlet noise with `dirichlet_alpha`, mixed in with weight `dirichlet_epsilon`
 Every stored position gives:
 
 - the input planes, stored as `uint8` since they hold only 0 and 1;
-- the policy target, the share of root visits per move;
+- the policy target, the share of root visits per move, stored as `float16` to halve its memory;
 - the value target, the game result for the player to move (+1 or −1, and
   `draw_penalty_attacker` or `_defender` for a draw), multiplied by `reward_discount` for every
   ply until the end of the game;
@@ -145,7 +152,8 @@ Every stored position gives:
 The buffer is a ring buffer, so the oldest positions are overwritten first. Its size is counted in
 samples, where one position counts as eight: the eight rotations and reflections of the board.
 Only one copy is kept, and a random symmetry is applied each time a position is drawn. Training
-waits until the buffer holds `min_buffer_size` samples.
+waits until the buffer holds `min_buffer_size` samples. On the 11×11 board a position takes about
+11 kB, so 64M samples (8M positions) take about 90 GB of memory.
 
 ### Training
 
@@ -168,19 +176,26 @@ Positions can be weighted by how their game ended (`ending_boost`, switched off 
 only rarely; switching it off later lets the network settle on what actually works. The weights
 are scaled to average 1, so the overall size of the loss stays the same.
 
-### Gating
+### Evaluation
 
-The new network plays `eval_games` games against the best network so far, with the evaluation
-search settings (`eval_c_puct`, `eval_fpu_reduction`) and a temperature for the first
-`eval_temperature_threshold` plies. If its Elo gain reaches `eval_min_elo`, it becomes the new
-best network and is saved as `best_model.pth`. This runs every `eval_frequency` iterations. With
+The new network plays `eval_games` games against `eval_opponents` earlier networks of the run.
+These are saved checkpoints picked at random from the last `eval_window` iterations, and each one
+is played equally often from both sides. The games use the evaluation search settings
+(`eval_c_puct`, `eval_fpu_reduction`) and a temperature for the first
+`eval_temperature_threshold` plies. This runs every `eval_frequency` iterations. With
 `eval_interval_growth`, the gap grows in proportion to the iteration number instead, since the
 Elo rises fast early and slowly later.
 
-Self-play always uses the newest network, not the best one. So gating only decides which network
-is saved as `best_model.pth`, and gives the Elo curve. That curve chains many small steps and
-overstates real progress. To compare runs, let their final networks play each other with
-`play.py` or `evaluate_elo.py`.
+After each evaluation, one Elo curve is fitted to all evaluation games of the run. Between two
+evaluated iterations the curve is a straight line, which gives each opponent its rating. Playing
+many different opponents keeps the curve honest: a network that only beats its direct predecessor
+does not score well against networks from 100 or 200 iterations back. The network with the
+highest Elo is saved as `best_model.pth`. Self-play always uses the newest network, so the
+evaluation only measures and never changes training.
+
+Runs before December 2026 compared each new network with the best one so far and added up the
+gains. That chained curve overstated real progress by 3 to 10 times, and `plot.py` draws it on
+its own axis. To compare runs, let their final networks play each other with `evaluate_elo.py`.
 
 The match against a random player (`eval_vs_random_frequency`) only tells anything very early in
 a run, and all configs switch it off.
@@ -221,8 +236,9 @@ Everything goes to `checkpoints/<rule set>/<run>/`:
 - `output.txt`, the log (`--log`, which `run.sh` sets);
 - `training_history.json`, with the losses, timings, self-play statistics and evaluation results
   of every iteration;
-- `games.jsonl`, one line per finished game: its type (`selfplay`, `vs_best` or `vs_random`), the
-  winner, the ending, the number of plies and the final board;
+- `games.jsonl`, one line per finished game: its type (`selfplay`, `vs_old` or `vs_random`), the
+  winner, the ending, the number of plies and the final board. `vs_old` marks the evaluation
+  games, which also name the opponent's iteration;
 - `checkpoint_iter_N.pth` every `save_frequency` iterations, `best_model.pth` and, at the end,
   `final_model.pth`. A checkpoint holds the network, the optimizer state, the history and the
   config;

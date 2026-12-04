@@ -15,10 +15,10 @@ Plots, saved next to the input file:
                                    game with a winner of the last 40 iterations, in one panel per
                                    winner and kind of game
   plot_final_boards_selfplay.png   Final boards of 28 random self-play games and of 28 random
-  plot_final_boards_vs_best.png    evaluation games of the last 40 iterations, with the color of
+  plot_final_boards_vs_old.png     evaluation games of the last 40 iterations, with the color of
                                    the winner around each board
 
-Self-play and the new-vs-best evaluation have separate panels or files. Random numbers have a fixed
+Self-play and the evaluation games have separate panels or files. Random numbers have a fixed
 seed, so the same file always gives the same plots.
 
 A resumed run writes the iterations it repeats to games.jsonl again, so those iterations hold the
@@ -41,7 +41,7 @@ from tafl import RULESETS, Rules, Tafl
 
 LAST_ITERATIONS = 40  # the scatter plots and the final boards use the games of this many iterations
 ATTACKER_COLOR, DEFENDER_COLOR, KING_COLOR, DRAW_COLOR = '#a32020', '#1f4e8c', '#e8b90e', '#8c8c8c'
-PANELS = [('selfplay', 'Self-Play Games'), ('vs_best', 'Evaluation Games (New vs Best Network)')]
+PANELS = [('selfplay', 'Self-Play Games'), ('vs_old', 'Evaluation Games (New vs Earlier Networks)')]
 SIDES = [('A', 'Attackers', ATTACKER_COLOR), ('D', 'Defenders', DEFENDER_COLOR)]
 
 

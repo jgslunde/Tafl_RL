@@ -50,10 +50,13 @@ def print_training_summary(history_file="checkpoints/training_history.json"):
             latest_defender = history['vs_random_defender_wins'][-1]
             print(f"  Latest games: {latest_attacker} attacker wins, {latest_defender} defender wins")
     
-    # Best network updates
-    if history['win_rates']:
-        updates = sum(1 for wr in history['win_rates'] if wr >= 0.55)
-        print(f"\nBest network updates: {updates}/{len(history['win_rates'])} evaluations")
+    # ELO fitted to the evaluations against earlier networks (see train.py)
+    fitted = [(i, elo) for i, elo in zip(history.get('eval_iterations', []), history.get('elo', []))
+              if elo is not None]
+    if fitted:
+        best = max(fitted, key=lambda point: point[1])
+        print(f"\nELO of iteration {fitted[-1][0]}: {fitted[-1][1]:+.0f} "
+              f"(strongest: iteration {best[0]}, {best[1]:+.0f})")
     
     print("\n" + "=" * 70)
     

@@ -46,6 +46,8 @@ class TrainingConfig:
     num_mcts_sims_defender = 100      # MCTS simulations for defender in self-play
     full_search_share = 1.0           # Share of moves with a full search; the others get a cheap one (1.0 = all full)
     cheap_search_sims = 60            # Simulations of a cheap search: no noise, position not stored for training
+    old_opponent_share = 0.0          # Share of games against an earlier network, whose moves are not stored
+    old_opponent_window = 400         # Those networks are drawn from the last N iterations
     c_puct = 1.4                      # MCTS exploration constant for self-play
     fpu_reduction = -0.5              # First Play Urgency: reduction relative to parent Q-value
     root_fpu_reduction = None         # FPU reduction at the root of self-play searches (None = fpu_reduction)
@@ -99,9 +101,9 @@ class TrainingConfig:
     use_data_augmentation = True      # Train on random board symmetries of every position
 
     # Evaluation
-    eval_games = 20                   # Games for the gating match (new vs best network)
-    eval_min_elo = 70.0               # Elo gain over the best network needed to replace it
-                                      # (+70 = a 60 % score; with 128 games about 2 standard errors)
+    eval_games = 20                   # Games of each evaluation against earlier networks
+    eval_window = 200                 # The opponents are drawn from the last N iterations
+    eval_opponents = 16               # Earlier networks per evaluation (if that many are saved)
     eval_frequency = 5                # Evaluate every N iterations (at least)
     eval_interval_growth = 0.0        # Evaluate only every growth x iteration iterations, if more (0 = off)
     eval_mcts_sims_attacker = 100     # MCTS simulations for attacker in evaluation
@@ -166,7 +168,8 @@ class TrainingConfig:
 SECTIONS: Dict[str, List[str]] = {
     "game": ["ruleset", "max_game_length"],
     "self_play": ["num_iterations", "num_games_per_iteration", "num_mcts_sims_attacker",
-                  "num_mcts_sims_defender", "full_search_share", "cheap_search_sims", "c_puct",
+                  "num_mcts_sims_defender", "full_search_share", "cheap_search_sims",
+                  "old_opponent_share", "old_opponent_window", "c_puct",
                   "fpu_reduction", "root_fpu_reduction", "reuse_tree", "search_discount", "temperature",
                   "temperature_mode", "temperature_threshold", "temperature_decay_moves",
                   "temperature_floor", "add_dirichlet_noise", "dirichlet_alpha", "dirichlet_epsilon", "use_random_opening_moves",
@@ -180,7 +183,8 @@ SECTIONS: Dict[str, List[str]] = {
                  "ending_boost_until", "draw_penalty_attacker",
                  "draw_penalty_defender"],
     "replay_buffer": ["replay_buffer_size", "min_buffer_size", "use_data_augmentation"],
-    "evaluation": ["eval_games", "eval_min_elo", "eval_frequency", "eval_interval_growth", "eval_mcts_sims_attacker",
+    "evaluation": ["eval_games", "eval_window", "eval_opponents", "eval_frequency",
+                   "eval_interval_growth", "eval_mcts_sims_attacker",
                    "eval_mcts_sims_defender", "eval_c_puct", "eval_fpu_reduction", "eval_temperature",
                    "eval_temperature_mode", "eval_temperature_threshold", "eval_temperature_decay_moves",
                    "eval_vs_random_games", "eval_vs_random_frequency"],

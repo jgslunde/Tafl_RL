@@ -10,8 +10,9 @@ output.txt is read into the layout of training_history.json (described in train.
 plots are made from one layout.
 
 Plots, saved next to the (first) input file:
-  plot_elo.png                       ELO vs iteration 0, and the ELO difference of each evaluation
-  plot_win_rates.png                 Win and draw rates in self-play and in the new-vs-best evaluation
+  plot_elo.png                       ELO fitted to the evaluations against earlier networks (and the
+                                     chained ELO of older runs, which compared with the best network)
+  plot_win_rates.png                 Win and draw rates in self-play and in the evaluations
   plot_losses.png                    Policy, value and L2 losses per iteration
   plot_gradients.png                 Gradient norms and average game length per iteration
   plot_buffer_time.png               Replay buffer size, iteration time and learning rate
@@ -19,14 +20,14 @@ Plots, saved next to the (first) input file:
   plot_epoch_gradients.png           Gradient norms per epoch
   plot_diversity.png                 Unique board states, game length and draw rate
   plot_endings.png                   Share of games ending in each way (king escaped, ...), in
-                                     self-play and in the new-vs-best evaluation. With a games.jsonl
+                                     self-play and in the evaluations. With a games.jsonl
                                      next to the input file, encirclements are split into proper
                                      rings and lone-king pockets
   plot_ending_moves_left_losses.png  Losses of the ending and moves-left outputs per epoch
 
 Several files of the same kind, of runs that continue each other (a new run started with
---load-weights from the previous one), are joined; the cumulative ELO of each run then continues
-from the end of the previous run.
+--load-weights from the previous one), are joined; the ELO of each run then continues from the end
+of the previous run.
 
 Usage: python plot.py <training_history.json | output.txt> [more files of continuing runs ...]
 
@@ -221,28 +222,34 @@ def side_results(results: list, side: str, key: str) -> np.ndarray:
 
 
 def plot_elo(history: dict, output_dir: str):
-    """ELO of the best network vs iteration 0, and the ELO difference of each evaluation."""
+    """The ELO fitted to the evaluations against earlier networks, with the strongest network
+    marked, and for older runs the chained ELO of their new-vs-best evaluations (own axis, since
+    it chains many steps and comes out far too high)."""
+    fitted = [(iteration, elo) for iteration, elo in zip(history['eval_iterations'], history['elo'])
+              if elo is not None]
+    # Older evaluations come first, so the chained ELO belongs to the first evaluation iterations
+    chained = list(zip(history['eval_iterations'], history['cumulative_elo']))
+
     fig, ax1 = plt.subplots(figsize=(10, 6))
-
     ax1.set_xlabel('Iteration', fontsize=12)
-    ax1.set_ylabel('Cumulative ELO vs First Version', fontsize=12, color='tab:blue')
-    ax1.plot(history['eval_iterations'], history['cumulative_elo'], 's-', color='tab:blue',
-             label='Cumulative ELO', linewidth=2, markersize=5)
-    ax1.tick_params(axis='y', labelcolor='tab:blue')
     ax1.grid(True, alpha=0.3)
-    ax1.set_ylim(bottom=0)
+    axes = [ax1]
+    if fitted:
+        ax1.plot(*zip(*fitted), 's-', color='tab:blue', linewidth=2, markersize=4,
+                 label='ELO, fitted to the games against earlier networks')
+        best = max(fitted, key=lambda point: point[1])
+        ax1.plot(*best, '*', color='tab:red', markersize=16, label=f'Strongest: iteration {best[0]}')
+        ax1.set_ylabel('ELO (vs the earliest opponent)', fontsize=12, color='tab:blue')
+    if chained:
+        ax = ax1.twinx() if fitted else ax1
+        axes.append(ax)
+        ax.plot(*zip(*chained), '-', color='tab:gray', linewidth=2,
+                label='Chained ELO of the new-vs-best evaluations (older runs)')
+        ax.set_ylabel('Chained ELO', fontsize=12, color='tab:gray')
 
-    ax2 = ax1.twinx()
-    ax2.set_ylabel('Individual ELO Difference', fontsize=12, color='tab:orange')
-    ax2.plot(history['eval_iterations'], np.array(history['elo_gain'], dtype=float), 'o-',
-             color='tab:orange', label='ELO Difference', linewidth=2, markersize=4, alpha=0.7)
-    ax2.tick_params(axis='y', labelcolor='tab:orange')
-    ax2.axhline(y=0, color='tab:orange', linestyle='--', linewidth=1, alpha=0.5)
-
-    ax1.set_title('ELO Ratings During Training', fontsize=14, fontweight='bold')
-    lines1, labels1 = ax1.get_legend_handles_labels()
-    lines2, labels2 = ax2.get_legend_handles_labels()
-    ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper left', fontsize=11)
+    ax1.set_title('ELO During Training', fontsize=14, fontweight='bold')
+    handles = [handle for ax in axes for handle in ax.get_legend_handles_labels()[0]]
+    ax1.legend(handles=handles, loc='upper left', fontsize=11)
 
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, 'plot_elo.png'), dpi=150)
@@ -251,7 +258,7 @@ def plot_elo(history: dict, output_dir: str):
 
 def plot_win_rates(history: dict, output_dir: str):
     """Win and draw rates of the self-play games, and the results of the new network in the
-    new-vs-best evaluations."""
+    evaluations (against earlier networks; in older runs against the best network)."""
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
     # Self-play: shares of all games of the iteration
@@ -282,7 +289,7 @@ def plot_win_rates(history: dict, output_dir: str):
             ('Draws', draws / (games['attackers'] + games['defenders']), '^-'),
             ('Score', np.array(history['win_rates'], dtype=float), 'D-')]:
         ax.plot(history['eval_iterations'], 100 * rate, marker, label=label, linewidth=2, markersize=4)
-    ax.set_title('Evaluation: New vs Best Network', fontsize=13, fontweight='bold')
+    ax.set_title('Evaluation: New vs Earlier Networks', fontsize=13, fontweight='bold')
 
     for ax in axes:
         ax.set_xlabel('Iteration', fontsize=12)
@@ -457,7 +464,7 @@ def plot_diversity(history: dict, output_dir: str):
 
 def pocket_shares(filepaths: list) -> dict:
     """
-    The share of lone-king pockets among the encirclements, by ('selfplay' or 'vs_best',
+    The share of lone-king pockets among the encirclements, by ('selfplay' or 'vs_old',
     iteration), from the games.jsonl next to each input file. As in analysis/tactics_scan.py, a ring
     around at most 2 defenders besides the king is a pocket, a larger one a proper ring.
     """
@@ -478,8 +485,8 @@ def pocket_shares(filepaths: list) -> dict:
 
 
 def plot_endings(history: dict, output_dir: str, pockets: dict):
-    """Share of games that ended in each way, stacked, for self-play and for the new-vs-best
-    evaluation (the games of the new network as attackers and as defenders added together).
+    """Share of games that ended in each way, stacked, for self-play and for the evaluations (the
+    games of the new network as attackers and as defenders added together).
     `pockets` is pocket_shares(): where it knows an iteration, its encirclements are split into
     proper rings and pockets (by share, since a games.jsonl may hold a resumed iteration twice)."""
 
@@ -502,7 +509,7 @@ def plot_endings(history: dict, output_dir: str, pockets: dict):
                 for iteration, endings in selfplay_tables if endings]
     evaluation = [(iteration, split_rings(Counter(result['attackers']['endings'])
                                           + Counter(result['defenders']['endings']),
-                                          pockets.get(('vs_best', iteration))))
+                                          pockets.get(('vs_old', iteration))))
                   for iteration, result in zip(history['eval_iterations'], history['eval_results'])
                   if result and 'endings' in result.get('attackers', {}) and 'endings' in result.get('defenders', {})]
     # All endings that occur, in the order of ENDING_COLORS (unknown ones last)
@@ -513,7 +520,7 @@ def plot_endings(history: dict, output_dir: str, pockets: dict):
 
     fig, axes = plt.subplots(1, 2, figsize=(15, 5), sharey=True)
     for ax, title, tables in [(axes[0], 'Self-Play Games', selfplay),
-                              (axes[1], 'Evaluation Games (New vs Best Network)', evaluation)]:
+                              (axes[1], 'Evaluation Games (New vs Earlier Networks)', evaluation)]:
         if tables:
             # Rows are iterations, columns are endings; an ending missing from a table counts as 0
             counts = np.array([[endings.get(name, 0) for name in names] for _, endings in tables], dtype=float)
@@ -577,11 +584,19 @@ def main():
         else:
             histories.append(parse_output_file(filepath))
 
-    # Join runs that continue each other. A later run counts its ELO from its own start.
+    # Histories of older runs have no fitted ELO, newer ones no chained ELO (see train.py)
+    for history in histories:
+        history.setdefault('elo', [None] * len(history['eval_iterations']))
+        history.setdefault('cumulative_elo', [])
+
+    # Join runs that continue each other. A later run counts its ELO from its own start, so it is
+    # shifted to continue from the last ELO of the run before.
     history = histories[0]
     for later in histories[1:]:
         offset = history['cumulative_elo'][-1] if history['cumulative_elo'] else 0.0
         later['cumulative_elo'] = [elo + offset for elo in later['cumulative_elo']]
+        offset = ([0.0] + [elo for elo in history['elo'] if elo is not None])[-1]
+        later['elo'] = [None if elo is None else elo + offset for elo in later['elo']]
         for key, values in history.items():
             if key in ('selfplay_results', 'timing'):
                 for subkey in values:

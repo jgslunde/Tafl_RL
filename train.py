@@ -19,12 +19,14 @@ import os
 import sys
 import time
 import json
+import shutil
 import tempfile
 from datetime import datetime
 from typing import List, Tuple, Dict, Optional
 import numpy as np
 import multiprocessing as mp
 from functools import partial
+from scipy.optimize import minimize
 
 try:
     import torch
@@ -44,7 +46,7 @@ from features import StateHistory, build_features
 from network_config import NetworkConfig
 from run_config import TrainingConfig, save_config  # TrainingConfig lives in run_config.py (JSON form there)
 from tafl import ENDINGS, Tafl, move_index
-from tafl_network import MOVES_LEFT_SCALE, TaflNet, load_weights, describe_network
+from tafl_network import MOVES_LEFT_SCALE, TaflNet, load_network, load_weights, describe_network
 
 
 # =============================================================================
@@ -62,6 +64,7 @@ class ReplayBuffer:
     -1 draw. endings holds how the game ended (an index into tafl.ENDINGS), moves_left the number
     of plies from the position to the end of the game. num_newest is the number of positions of the
     last add() call (one iteration of self-play), which train_network holds out for validation.
+    Policies are stored as float16, which halves the memory of the largest array.
     """
 
     def __init__(self, max_samples: int, state_shape: Tuple[int, ...], policy_size: int,
@@ -69,7 +72,7 @@ class ReplayBuffer:
         self.num_symmetries = num_symmetries
         capacity = max_samples // num_symmetries
         self.states = np.zeros((capacity,) + tuple(state_shape), dtype=np.uint8)
-        self.policies = np.zeros((capacity, policy_size), dtype=np.float32)
+        self.policies = np.zeros((capacity, policy_size), dtype=np.float16)
         self.values = np.zeros(capacity, dtype=np.float32)
         self.winners = np.zeros(capacity, dtype=np.int8)
         self.endings = np.zeros(capacity, dtype=np.int64)
@@ -469,10 +472,13 @@ def symmetry_permutations(board_size: int) -> Tuple[np.ndarray, np.ndarray]:
 
 def game_record(game: Tafl, game_type: str, network_side: str = None) -> dict:
     """
-    What games.jsonl keeps of a finished game: its type ("selfplay", "vs_random" or "vs_best"), who
+    What games.jsonl keeps of a finished game: its type ("selfplay", "vs_random" or "vs_old"), who
     won ("attackers", "defenders" or None for a draw), how (one of tafl.ENDINGS), after how many
     plies, and the final board (one string per row, as in tafl setups: A, D, K and . for empty).
-    In evaluation games, network_side is the side the network under evaluation played.
+    In evaluation games, network_side is the side the network under evaluation played. "vs_old"
+    games are played against earlier networks; evaluate_vs_earlier adds the opponent's iteration
+    as 'opponent'. Files of older runs mark their evaluation games "vs_best". Self-play games
+    against an earlier network (see old_opponent_share) also have 'network_side' and 'opponent'.
     """
     winner = None if game.winner is None else ('attackers', 'defenders')[game.winner]
     record = {'type': game_type, 'winner': winner, 'ending': game.end_reason,
@@ -534,10 +540,14 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                                 add_dirichlet_noise, dirichlet_alpha, dirichlet_epsilon, fpu_reduction,
                                 track_unique_states=False, use_random_opening_moves=False, max_game_length=500,
                                 search_discount=1.0, full_search_share=1.0, cheap_search_sims=60,
-                                temperature_floor=0.0, root_fpu_reduction=None, reuse_tree=False):
+                                temperature_floor=0.0, root_fpu_reduction=None, reuse_tree=False,
+                                opponent=None, network_side=0):
     """
     Worker function for parallel self-play game generation.
     Must be at module level for multiprocessing. Imports torch inside to avoid pickling issues.
+
+    With `opponent`, the game is played against an earlier network, and only the moves of the
+    network of network_path are stored. The earlier network searches the same way, without noise.
 
     Args:
         network_path: ONNX file of the network (see _export_for_workers)
@@ -566,6 +576,9 @@ def _play_self_play_game_worker(network_path, network_config, rules,
         root_fpu_reduction: FPU reduction at the root (None: fpu_reduction)
         reuse_tree: Start each search from the subtree of the move just played, whose visits count
                     toward the search's simulations
+        opponent: (ONNX file, iteration) of an earlier network, or None for self-play
+        network_side: The side the network of network_path plays against `opponent` (0 attacker,
+                      1 defender)
 
     Returns:
         dict with game data and MCTS timing information, or None if _stop_self_play was set
@@ -590,18 +603,18 @@ def _play_self_play_game_worker(network_path, network_config, rules,
         from mcts import MCTS
 
         network = OnnxNet(network_path)
+        side_networks = [network, network]  # the network of each side: attacker, defender
+        if opponent is not None:
+            side_networks[1 - network_side] = OnnxNet(opponent[0])
 
-        # Create MCTS instances for each player (with different simulation counts)
-        mcts_attacker = MCTS(network, num_simulations=num_sims_attacker, c_puct=c_puct, device='cpu',
-                            add_dirichlet_noise=add_dirichlet_noise, dirichlet_alpha=dirichlet_alpha,
-                            dirichlet_epsilon=dirichlet_epsilon, fpu_reduction=fpu_reduction,
-                            search_discount=search_discount, feature_spec=feature_spec,
-                            root_fpu_reduction=root_fpu_reduction)
-        mcts_defender = MCTS(network, num_simulations=num_sims_defender, c_puct=c_puct, device='cpu',
-                            add_dirichlet_noise=add_dirichlet_noise, dirichlet_alpha=dirichlet_alpha,
-                            dirichlet_epsilon=dirichlet_epsilon, fpu_reduction=fpu_reduction,
-                            search_discount=search_discount, feature_spec=feature_spec,
-                            root_fpu_reduction=root_fpu_reduction)
+        # One MCTS per side, with its network and simulation count
+        mcts_attacker, mcts_defender = [
+            MCTS(side_network, num_simulations=sims, c_puct=c_puct, device='cpu',
+                 add_dirichlet_noise=add_dirichlet_noise, dirichlet_alpha=dirichlet_alpha,
+                 dirichlet_epsilon=dirichlet_epsilon, fpu_reduction=fpu_reduction,
+                 search_discount=search_discount, feature_spec=feature_spec,
+                 root_fpu_reduction=root_fpu_reduction)
+            for side_network, sims in zip(side_networks, (num_sims_attacker, num_sims_defender))]
         mcts_attacker.reset_timing_stats()
         mcts_defender.reset_timing_stats()
 
@@ -652,11 +665,12 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                 # The random plies are not stored: the first MCTS move gives the first training sample
 
         king_left_throne = False  # for temperature_mode "king"
-        tree = None  # with reuse_tree: the searched subtree of the last move (shared by both sides)
+        trees = [None, None]  # with reuse_tree: the subtree each side's next search starts from
         while not game.game_over:
             if _stop_self_play.is_set():
                 return None
             current_player = game.current_player
+            own_move = opponent is None or current_player == network_side  # a move to store
 
             # Select MCTS based on current player
             mcts = mcts_attacker if current_player == 0 else mcts_defender
@@ -712,9 +726,10 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                 full_search = np.random.random() < full_search_share
                 full_sims = num_sims_attacker if current_player == 0 else num_sims_defender
                 mcts.num_simulations = full_sims if full_search else cheap_search_sims
-                mcts.add_dirichlet_noise = add_dirichlet_noise and full_search
+                mcts.add_dirichlet_noise = add_dirichlet_noise and full_search and own_move
                 # Pass state_history for history planes support
-                visit_probs = mcts.search(game, state_history=state_history, root=tree)
+                visit_probs = mcts.search(game, state_history=state_history,
+                                          root=trees[current_player])
                 
                 # Convert to policy vector
                 policy_size = board_size * board_size * 4 * (board_size - 1)
@@ -723,8 +738,8 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                     idx = move_index(move, board_size)
                     policy[idx] = prob
             
-            # Store experience (full searches only)
-            if full_search:
+            # Store experience (full searches of the network of network_path only)
+            if full_search and own_move:
                 states.append(state)
                 policies.append(policy)
                 players.append(current_player)
@@ -756,11 +771,18 @@ def _play_self_play_game_worker(network_path, network_config, rules,
             move_count += 1
 
             # Keep the played move's subtree for the next search, if it was searched (not after the
-            # win-in-one shortcut, which ends the game anyway). Detached, the rest is freed.
-            tree = None
-            if reuse_tree and mate_in_1_move is None and mcts.root.children[move].visit_count > 0:
-                tree = mcts.root.children[move]
-                tree.parent = None
+            # win-in-one shortcut, which ends the game anyway). Detached, the rest is freed. In
+            # self-play both sides share one tree. Against an earlier network each side keeps its
+            # own tree, so every move takes both trees one level down.
+            if reuse_tree and mate_in_1_move is None:
+                trees[current_player] = mcts.root
+                if opponent is None:
+                    trees[1 - current_player] = mcts.root
+                for side, tree in enumerate(trees):
+                    child = tree.children.get(move) if tree is not None else None
+                    trees[side] = child if child is not None and child.visit_count > 0 else None
+                    if trees[side] is not None:
+                        trees[side].parent = None
 
             # Update state history after the move
             if state_history is not None:
@@ -784,6 +806,9 @@ def _play_self_play_game_worker(network_path, network_config, rules,
         winner = int(game.winner) if game.winner is not None else None
         num_moves = int(move_count)
         record = game_record(game, 'selfplay')
+        if opponent is not None:
+            record.update(network_side=('attackers', 'defenders')[network_side],
+                          opponent=opponent[1])
 
         # Clean up references to prevent pickle errors
         # Convert states/policies to ensure they're picklable numpy arrays without references
@@ -854,11 +879,15 @@ def _export_for_workers(network: nn.Module, config: TrainingConfig) -> str:
 
 
 def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
-                           attacker_sims: int = None,
-                           defender_sims: int = None) -> Tuple[Tuple, List[dict], dict]:
+                           attacker_sims: int = None, defender_sims: int = None,
+                           iteration: int = 0) -> Tuple[Tuple, List[dict], dict]:
     """
     Generate self-play games and their training positions.
     Uses multiprocessing to parallelize game generation.
+
+    A share config.old_opponent_share of the games is played against earlier networks: up to 16
+    saved checkpoints, drawn uniformly from the last config.old_opponent_window iterations before
+    `iteration`, and shared by these games. The agent's network plays attackers in half of them.
 
     Args:
         agent: Agent to use for self-play
@@ -867,6 +896,7 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
               the end (its workers exit), so the caller must create a new one.
         attacker_sims: Override for attacker simulation count (uses config value if None)
         defender_sims: Override for defender simulation count (uses config value if None)
+        iteration: The iteration of the agent's network (the checkpoint it was saved as)
 
     Returns:
         Tuple of (positions, games, stats) where:
@@ -885,11 +915,30 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
     if attacker_sims is not None or defender_sims is not None:
         print(f"  Using dynamic simulation counts: Attacker {num_sims_attacker}, Defender {num_sims_defender}")
     
-    network_path = _export_for_workers(agent.network, config)
+    # Earlier networks: exporting one takes ~0.3 s, so 16 of them are shared by all their games
+    checkpoint = lambda i: os.path.join(config.checkpoint_dir, f"checkpoint_iter_{i}.pth")
+    earlier = [i for i in range(max(1, iteration - config.old_opponent_window), iteration)
+               if os.path.exists(checkpoint(i))] if config.old_opponent_share > 0 else []
+    opponent_iterations = sorted(int(i) for i in
+                                 np.random.choice(earlier, min(16, len(earlier)), replace=False))
+    paths = [_export_for_workers(agent.network, config)]  # ONNX files: this network, then earlier ones
     try:
-        # Worker arguments for up to 2 * num_games_per_iteration games (only the first N finished are used)
+        for i in opponent_iterations:
+            paths.append(_export_for_workers(load_network(checkpoint(i))[0], config))
+        opponents = list(zip(paths[1:], opponent_iterations))
+        # Up to 2 * num_games_per_iteration games are started (only the first N finished are used).
+        # Each is played against a random earlier network with probability old_opponent_share.
+        num_tasks = 2 * config.num_games_per_iteration
+        game_opponents = [opponents[np.random.randint(len(opponents))]
+                          if opponents and np.random.random() < config.old_opponent_share else None
+                          for _ in range(num_tasks)]
+        if opponents:
+            print(f"  {config.old_opponent_share:.0%} of the games against {len(opponents)} "
+                  f"earlier networks (iterations {opponent_iterations[0]} to "
+                  f"{opponent_iterations[-1]})")
+
         network_config = config.network.to_dict()
-        worker_args = [(network_path, network_config, config.rules,
+        worker_args = [(paths[0], network_config, config.rules,
                         num_sims_attacker, num_sims_defender,
                         config.c_puct, config.temperature, config.temperature_mode,
                         config.temperature_threshold, config.temperature_decay_moves,
@@ -897,8 +946,9 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
                         config.fpu_reduction, config.track_unique_states,
                         config.use_random_opening_moves, config.max_game_length, config.search_discount,
                         config.full_search_share, config.cheap_search_sims, config.temperature_floor,
-                        config.root_fpu_reduction, config.reuse_tree)
-                       for game_idx in range(2 * config.num_games_per_iteration)]
+                        config.root_fpu_reduction, config.reuse_tree, game_opponents[game_idx],
+                        game_idx % 2)
+                       for game_idx in range(num_tasks)]
 
         # Play games in parallel. imap_unordered with chunksize=1 hands out one game at a time, and once
         # num_games_per_iteration games are done the games still running are stopped. This keeps every
@@ -942,7 +992,8 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
         else:
             game_results = [_play_self_play_game_worker(*args) for args in worker_args[:config.num_games_per_iteration]]
     finally:
-        os.unlink(network_path)
+        for path in paths:
+            os.unlink(path)
     
     # MCTS timing aggregation
     mcts_timing_totals = {
@@ -1026,6 +1077,10 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
     print(f"Results: {attacker_wins} attacker wins ({100*attacker_wins/total_games:.1f}%), "
           f"{defender_wins} defender wins ({100*defender_wins/total_games:.1f}%), "
           f"{draws} draws ({100*draws/total_games:.1f}%)")
+    old_games = [record for record in games if 'opponent' in record]
+    if old_games:
+        print(f"Against earlier networks: {len(old_games)} games, the newest network scored "
+              f"{100 * np.mean([game_score(record) for record in old_games]):.1f}%")
     print(f"Average game length: {np.mean([record['plies'] for record in games]):.1f} moves")
     print("How the games ended:")
     print_endings({'self-play games': games}, config.rules)
@@ -1158,7 +1213,7 @@ def train_network(network: nn.Module, buffer: ReplayBuffer,
             policies[rows] = policies[rows][:, move_perm[k]]
         states = states.reshape((len(indices),) + buffer.states.shape[1:]).astype(np.float32)
         return (torch.from_numpy(states).to(device),
-                torch.from_numpy(policies).to(device),
+                torch.from_numpy(policies.astype(np.float32)).to(device),
                 torch.from_numpy(buffer.values[indices]).to(device),
                 torch.from_numpy(buffer.winners[indices]).to(device),
                 torch.from_numpy(buffer.endings[indices]).to(device),
@@ -1394,7 +1449,7 @@ def _evaluate_vs_random_worker(network_path, network_config, rules,
 
 
 def game_score(record: dict) -> float:
-    """The score of the evaluated network in an evaluation game record: 1 win, 0.5 draw, 0 loss."""
+    """The score of the network of a game record with 'network_side': 1 win, 0.5 draw, 0 loss."""
     return 0.5 if record['winner'] is None else float(record['winner'] == record['network_side'])
 
 
@@ -1418,8 +1473,53 @@ def calculate_elo_difference(win_rate: float) -> float:
     
     # ELO difference from win rate
     elo_diff = -400 * np.log10((1 / win_rate) - 1)
-    
+
     return elo_diff
+
+
+def fit_elo_curve(evaluations: List[Tuple[int, List[list]]],
+                  prior_sd: float = 400.0) -> Dict[int, float]:
+    """
+    Fit the ELO of the run's networks over the iterations to all evaluation games.
+
+    The ELO is taken to change linearly between the evaluated iterations, which gives the ELO of
+    every opponent. A weak prior on the ELO steps between neighbouring evaluated iterations
+    (standard deviation prior_sd) keeps the fit finite when a network won or lost all its games.
+
+    Args:
+        evaluations: (iteration, opponents) of each evaluation, with opponents as evaluate_vs_earlier
+                     returns them: [opponent iteration, score (draws count half), games]
+
+    Returns:
+        the ELO of each evaluated iteration, relative to the earliest opponent iteration (ELO 0)
+    """
+    pairs = np.array([(iteration, i, score, games) for iteration, opponents in evaluations
+                      for i, score, games in opponents], dtype=float)
+    new, old, score, games = pairs.T
+    knots = np.array(sorted({iteration for iteration, _ in evaluations} | {old.min()}), dtype=float)
+
+    # Row k of `difference` gives the ELO difference of pair k (new minus opponent) from the ELOs
+    # at the knots: an iteration's ELO is a linear interpolation between its two neighbouring knots
+    interpolation = lambda x: np.array([np.interp(x, knots, row) for row in np.eye(len(knots))]).T
+    difference = interpolation(new) - interpolation(old)
+    steps = np.diff(np.eye(len(knots)), axis=0)  # ELO steps between neighbouring knots
+    c = np.log(10) / 400  # the expected score of an ELO difference d is 1 / (1 + exp(-c d))
+
+    def loss(free: np.ndarray) -> Tuple[float, np.ndarray]:
+        """Negative log-likelihood of the scores plus the prior, and its gradient."""
+        elo = np.concatenate([[0.0], free])  # the earliest knot is fixed at ELO 0
+        z = c * difference @ elo
+        expected = 1 / (1 + np.exp(-z))
+        # log p = -log(1 + exp(-z)) and log(1 - p) = -log(1 + exp(z)), without overflow
+        nll = np.sum(score * np.logaddexp(0, -z) + (games - score) * np.logaddexp(0, z))
+        nll += 0.5 * np.sum((steps @ elo / prior_sd) ** 2)
+        gradient = (c * difference.T @ (games * expected - score)
+                    + steps.T @ steps @ elo / prior_sd ** 2)
+        return nll, gradient[1:]
+
+    elo = np.concatenate([[0.0], minimize(loss, np.zeros(len(knots) - 1), jac=True,
+                                          method='L-BFGS-B').x])
+    return {int(knot): float(value) for knot, value in zip(knots, elo)}
 
 
 def evaluate_vs_random(network: nn.Module, config: TrainingConfig,
@@ -1539,25 +1639,24 @@ def evaluate_vs_random(network: nn.Module, config: TrainingConfig,
     }
 
 
-def _evaluate_networks_worker(new_network_path, old_network_path,
-                             network_config, rules, num_sims_attacker, num_sims_defender, c_puct,
-                             new_plays_attacker,
-                             game_idx, temperature, temperature_mode, temperature_threshold, temperature_decay_moves, fpu_reduction,
-                             max_moves=500, search_discount=1.0):
+def _evaluate_networks_worker(old_network_path, new_plays_attacker, new_network_path,
+                              network_config, rules, num_sims_attacker, num_sims_defender, c_puct,
+                              temperature, temperature_mode, temperature_threshold,
+                              temperature_decay_moves, fpu_reduction, max_moves=500,
+                              search_discount=1.0):
     """
-    Worker function for parallel network evaluation.
-    Must be at module level for multiprocessing. Imports inside to avoid pickling issues.
+    Worker function for parallel network evaluation: one game of the new network against an
+    earlier one. Must be at module level for multiprocessing.
 
     Args:
-        new_network_path: ONNX file of the new network (see _export_for_workers)
-        old_network_path: ONNX file of the old network
+        old_network_path: ONNX file of the earlier network (see _export_for_workers)
+        new_plays_attacker: Whether new network plays as attacker
+        new_network_path: ONNX file of the new network
         network_config: NetworkConfig.to_dict() of both networks
         rules: the rule set (tafl.Rules, the same as in self-play)
         num_sims_attacker: MCTS simulations per move for attacker
         num_sims_defender: MCTS simulations per move for defender
         c_puct: MCTS exploration constant
-        new_plays_attacker: Whether new network plays as attacker
-        game_idx: Game index (unused, for pool.map)
         temperature: Sampling temperature for move selection
         temperature_mode: "fixed", "king", or "decay"
         temperature_threshold: Move number for temperature drop (for "fixed" mode)
@@ -1603,134 +1702,78 @@ def _evaluate_networks_worker(new_network_path, old_network_path,
     game = play_game(*agents, rules, display=False, temperature=temperature,
                      temperature_mode=temperature_mode, temperature_threshold=temperature_threshold,
                      temperature_decay_moves=temperature_decay_moves, max_moves=max_moves)
-    return game_record(game, 'vs_best', 'attackers' if new_plays_attacker else 'defenders')
+    return game_record(game, 'vs_old', 'attackers' if new_plays_attacker else 'defenders')
 
 
-def evaluate_networks(new_network: nn.Module, old_network: nn.Module,
-                     config: TrainingConfig, pool=None) -> Tuple[float, List[dict]]:
+def evaluate_vs_earlier(network: nn.Module, iteration: int,
+                        config: TrainingConfig) -> Tuple[List[list], List[dict]]:
     """
-    Evaluate new network against old network.
-    Uses multiprocessing to parallelize evaluation games.
-    
-    Args:
-        new_network: New network to evaluate
-        old_network: Old network to compare against
-        config: Training configuration
-        pool: Optional multiprocessing pool to use (if None, creates temporary pool)
-    
+    Play the network of `iteration` against earlier networks of the run: eval_opponents saved
+    checkpoints, drawn uniformly from the last eval_window iterations. Each opponent gets the same
+    number of games as attackers and as defenders. The games run on config.num_workers workers.
+
     Returns:
-        score_rate: score as fraction (wins + 0.5 * draws) / total_games
-        games: the game records
+        opponents: [opponent iteration, score of the network (draws count half), games] for each
+                   opponent; empty if no earlier checkpoint is saved
+        games: the game records, with the side of the evaluated network and the opponent iteration
     """
-    print(f"\nEvaluating new network vs old network ({config.eval_games} games using {config.num_workers} workers)...")
-    
-    new_path = _export_for_workers(new_network, config)
-    old_path = _export_for_workers(old_network, config)
+    checkpoint = lambda i: os.path.join(config.checkpoint_dir, f"checkpoint_iter_{i}.pth")
+    earlier = [i for i in range(max(1, iteration - config.eval_window), iteration)
+               if os.path.exists(checkpoint(i))]
+    num_opponents = min(config.eval_opponents, len(earlier), config.eval_games // 2)
+    if num_opponents == 0:
+        return [], []
+    opponents = sorted(int(i) for i in np.random.choice(earlier, num_opponents, replace=False))
+    print(f"\nEvaluating against {num_opponents} earlier networks (iterations {opponents[0]} to "
+          f"{opponents[-1]}; {config.eval_games} games using {config.num_workers} workers)...")
+
+    # Game k: the network plays attackers if k is even, against opponent (k // 2) % num_opponents
+    game_opponents = [(k // 2) % num_opponents for k in range(config.eval_games)]
+    game_attackers = [k % 2 == 0 for k in range(config.eval_games)]
+    paths = [_export_for_workers(network, config)]  # the network's ONNX file, then the opponents'
     try:
-        # Create worker function with partial - alternates who plays attacker based on game index
-        # Game indices 0, 2, 4, ... have new network as attacker
-        # Game indices 1, 3, 5, ... have new network as defender
-        # This is handled by using modulo inside the worker function parameters
-        
-        # Create two partial functions - one for new as attacker, one for new as defender
-        half_games = config.eval_games // 2
-        remainder = config.eval_games % 2
-
+        for i in opponents:
+            paths.append(_export_for_workers(load_network(checkpoint(i))[0], config))
         # Evaluation games use the same rules and draw limit as self-play
-        network_config = config.network.to_dict()
-        worker_func_new_attacker = partial(
-            _evaluate_networks_worker,
-            new_path,
-            old_path,
-            network_config,
-            config.rules,
-            config.eval_mcts_sims_attacker,
-            config.eval_mcts_sims_defender,
-            config.eval_c_puct,
-            True,  # new_plays_attacker
-            # game_idx is provided by map()
-            # temperature and mode parameters below
-            temperature=config.eval_temperature,
-            temperature_mode=config.eval_temperature_mode,
-            temperature_threshold=config.eval_temperature_threshold,
-            temperature_decay_moves=config.eval_temperature_decay_moves,
-            fpu_reduction=config.eval_fpu_reduction,
-            max_moves=config.max_game_length,
-            search_discount=config.search_discount
-        )
-
-        worker_func_new_defender = partial(
-            _evaluate_networks_worker,
-            new_path,
-            old_path,
-            network_config,
-            config.rules,
-            config.eval_mcts_sims_attacker,
-            config.eval_mcts_sims_defender,
-            config.eval_c_puct,
-            False,  # new_plays_attacker
-            # game_idx is provided by map()
-            # temperature and mode parameters below
-            temperature=config.eval_temperature,
-            temperature_mode=config.eval_temperature_mode,
-            temperature_threshold=config.eval_temperature_threshold,
-            temperature_decay_moves=config.eval_temperature_decay_moves,
-            fpu_reduction=config.eval_fpu_reduction,
-            max_moves=config.max_game_length,
-            search_discount=config.search_discount
-        )
-
-        # Play games in parallel. Both colours are submitted before waiting, so all workers stay
-        # busy instead of running the two halves one after the other.
+        worker = partial(_evaluate_networks_worker, new_network_path=paths[0],
+                         network_config=config.network.to_dict(), rules=config.rules,
+                         num_sims_attacker=config.eval_mcts_sims_attacker,
+                         num_sims_defender=config.eval_mcts_sims_defender,
+                         c_puct=config.eval_c_puct, temperature=config.eval_temperature,
+                         temperature_mode=config.eval_temperature_mode,
+                         temperature_threshold=config.eval_temperature_threshold,
+                         temperature_decay_moves=config.eval_temperature_decay_moves,
+                         fpu_reduction=config.eval_fpu_reduction,
+                         max_moves=config.max_game_length, search_discount=config.search_discount)
+        tasks = [(paths[1 + o], attacker) for o, attacker in zip(game_opponents, game_attackers)]
         if config.num_workers > 1:
-            if pool is not None:
-                # Use provided persistent pool
-                attacker_async = pool.map_async(worker_func_new_attacker, range(half_games + remainder), chunksize=1)
-                defender_async = pool.map_async(worker_func_new_defender, range(half_games), chunksize=1)
-                results = attacker_async.get() + defender_async.get()
-            else:
-                # Create temporary pool (for backward compatibility)
-                with mp.Pool(processes=config.num_workers, maxtasksperchild=10) as temp_pool:
-                    attacker_async = temp_pool.map_async(worker_func_new_attacker, range(half_games + remainder), chunksize=1)
-                    defender_async = temp_pool.map_async(worker_func_new_defender, range(half_games), chunksize=1)
-                    results = attacker_async.get() + defender_async.get()
+            with mp.Pool(processes=config.num_workers, maxtasksperchild=10) as pool:
+                results = pool.starmap(worker, tasks, chunksize=1)
         else:
-            # Single-threaded fallback
-            results = [worker_func_new_attacker(i) for i in range(half_games + remainder)]
-            results += [worker_func_new_defender(i) for i in range(half_games)]
+            results = [worker(*task) for task in tasks]
     finally:
-        os.unlink(new_path)
-        os.unlink(old_path)
-    
-    # Process results - split by attacker/defender. Scores: 1.0 = win, 0.5 = draw, 0.0 = loss
-    attacker_results = results[:half_games + remainder]
-    defender_results = results[half_games + remainder:]
-    attacker_scores = [game_score(record) for record in attacker_results]
-    defender_scores = [game_score(record) for record in defender_results]
-    scores = attacker_scores + defender_scores
+        for path in paths:
+            os.unlink(path)
 
-    # Count wins and draws separately
-    attacker_wins = attacker_scores.count(1.0)
-    attacker_draws = attacker_scores.count(0.5)
-    defender_wins = defender_scores.count(1.0)
-    defender_draws = defender_scores.count(0.5)
-
-    total_wins = attacker_wins + defender_wins
-    total_draws = attacker_draws + defender_draws
-    total_losses = config.eval_games - total_wins - total_draws
-
-    # Calculate score (wins + 0.5 * draws) for ELO
-    total_score = sum(scores)
-    score_rate = total_score / config.eval_games
-
-    print(f"  As Attacker: {attacker_wins}/{half_games + remainder} wins, {attacker_draws} draws")
-    print(f"  As Defender: {defender_wins}/{half_games} wins, {defender_draws} draws")
-    print(f"New network results: {total_wins}W-{total_losses}L-{total_draws}D ({100*score_rate:.1f}% score)")
+    # Scores of the network: 1 win, 0.5 draw, 0 loss
+    for record, o in zip(results, game_opponents):
+        record['opponent'] = opponents[o]
+    scores = np.array([game_score(record) for record in results])
+    game_opponents = np.array(game_opponents)
+    opponent_results = [[i, float(scores[game_opponents == o].sum()), int(np.sum(game_opponents == o))]
+                        for o, i in enumerate(opponents)]
+    attackers = [record for record, attacker in zip(results, game_attackers) if attacker]
+    defenders = [record for record, attacker in zip(results, game_attackers) if not attacker]
+    for side, records in [('Attacker', attackers), ('Defender', defenders)]:
+        side_scores = [game_score(record) for record in records]
+        print(f"  As {side}: {side_scores.count(1.0)}/{len(records)} wins, "
+              f"{side_scores.count(0.5)} draws")
+    wins, draws = int(np.sum(scores == 1.0)), int(np.sum(scores == 0.5))
+    print(f"New network results: {wins}W-{len(scores) - wins - draws}L-{draws}D "
+          f"({100 * scores.mean():.1f}% score)")
     print("  How the games ended:")
-    print_endings({'new as attackers': attacker_results, 'new as defenders': defender_results},
-                  config.rules)
-
-    return score_rate, results
+    print_endings({'new as attackers': attackers, 'new as defenders': defenders}, config.rules)
+    return opponent_results, results
 
 
 # =============================================================================
@@ -1818,6 +1861,9 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
         config: TrainingConfig object
         resume_from: path to checkpoint to resume from (loads weights, optimizer, history)
         load_weights_from: path to checkpoint to load only weights from (starts fresh otherwise)
+
+    Returns:
+        (the trained network, the training history)
     """
     # Validate that resume_from and load_weights_from are not both specified
     if resume_from is not None and load_weights_from is not None:
@@ -1890,6 +1936,9 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     if config.full_search_share < 1.0:
         print(f"  Only on {100 * config.full_search_share:.0f} % of moves; the others get {config.cheap_search_sims} "
               "simulations without noise and are not stored for training")
+    if config.old_opponent_share > 0:
+        print(f"  {100 * config.old_opponent_share:.0f} % of games against earlier networks of the "
+              f"last {config.old_opponent_window} iterations, whose moves are not stored")
     print("Evaluation simulations:")
     print(f"  Attacker: {config.eval_mcts_sims_attacker}")
     print(f"  Defender: {config.eval_mcts_sims_defender}")
@@ -2003,8 +2052,8 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     print(f"Eval frequency (network vs network): every {config.eval_frequency} iterations")
     if config.eval_interval_growth > 0:
         print(f"  or every {config.eval_interval_growth} x the iteration number, if that is more")
-    print(f"Eval games (network vs network): {config.eval_games}")
-    print(f"Elo gain needed to replace the best network: {config.eval_min_elo:+.0f}")
+    print(f"Eval games (network vs network): {config.eval_games}, against {config.eval_opponents} "
+          f"earlier networks of the last {config.eval_window} iterations")
     print(f"Eval vs random frequency: every {config.eval_vs_random_frequency} iteration(s)")
     print(f"Eval vs random games: {config.eval_vs_random_games} per color ({config.eval_vs_random_games * 2} total)")
     print("Note: Will stop evaluating vs random once 100% win rate is achieved")
@@ -2073,22 +2122,6 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     # 2. We only need compilation speedup during training phase
     # We'll compile a separate copy for training only
 
-    # Initialize best network (for evaluation)
-    best_network = TaflNet(config.network, config.board_size).to(config.device)
-
-    # Load best network from best_model.pth if resuming and it exists, otherwise copy current network
-    best_model_path = os.path.join(config.checkpoint_dir, 'best_model.pth')
-    if resume_from is not None and os.path.exists(best_model_path):
-        print(f"Loading best network from {best_model_path}")
-        checkpoint = torch.load(best_model_path, map_location=config.device, weights_only=False)
-        load_weights(best_network, checkpoint)
-    else:
-        # Starting fresh, loading weights only, or no best model exists yet
-        # Clean state dict to remove _orig_mod. prefix from compiled network
-        best_network.load_state_dict(clean_state_dict(network.state_dict()))
-        if load_weights_from is not None:
-            print("Initialized best network with loaded weights")
-    
     # Initialize replay buffer (each position is stored once and stands for its 8 symmetries)
     state_shape = (config.network.features.num_planes, config.board_size, config.board_size)
     replay_buffer = ReplayBuffer(config.replay_buffer_size, state_shape, config.policy_size,
@@ -2123,9 +2156,6 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
         print(f"Using fixed simulation counts (attacker={config.num_mcts_sims_attacker}, "
               f"defender={config.num_mcts_sims_defender})")
     
-    # ELO tracking - cumulative ELO relative to initial random network
-    cumulative_elo = 0.0  # Start at 0 (random network baseline)
-    
     # Track if 100% win rate vs random has been achieved
     achieved_100_percent_vs_random = False
     
@@ -2143,11 +2173,6 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
             with open(history_path, 'r') as f:
                 training_history = json.load(f)
 
-        # Resume cumulative ELO if available
-        if training_history.get('cumulative_elo'):
-            cumulative_elo = training_history['cumulative_elo'][-1]
-            print(f"Resuming with cumulative ELO: {cumulative_elo:+.1f}")
-        
         # Check if 100% win rate was already achieved
         if training_history.get('vs_random_win_rate'):
             last_win_rate = training_history['vs_random_win_rate'][-1]
@@ -2242,7 +2267,8 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
                 'evaluation_params': {
                     'eval_frequency': config.eval_frequency,
                     'num_eval_games': config.eval_games,
-                    'eval_min_elo': config.eval_min_elo,
+                    'eval_window': config.eval_window,
+                    'eval_opponents': config.eval_opponents,
                     'eval_vs_random_frequency': config.eval_vs_random_frequency,
                     'num_eval_vs_random_games': config.eval_vs_random_games,
                 },
@@ -2253,9 +2279,13 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     # - each iteration (lines up with 'iterations'): the losses and gradient norms of LOSS_KEYS
     #   (None if training was skipped), the learning rate, buffer size, loss boosts [attacker,
     #   defender], 'selfplay_results' and 'timing'
-    # - each new-vs-best evaluation (lines up with 'eval_iterations'): the score of the new network
-    #   ('win_rates', draws count half), ELO gain, cumulative ELO vs iteration 0 and
-    #   evaluation_summary ('eval_results')
+    # - each evaluation against earlier networks (lines up with 'eval_iterations'): the score of
+    #   the new network ('win_rates', draws count half), evaluation_summary ('eval_results'), the
+    #   results per opponent ('eval_opponents', see evaluate_vs_earlier) and the ELO fitted to all
+    #   evaluations so far ('elo', relative to the earliest opponent; refitted at each evaluation)
+    #   Histories of older runs, which compared each new network with the best one only, also hold
+    #   'elo_gain' and the chained 'cumulative_elo' of those evaluations, and None for their
+    #   'eval_opponents' and 'elo'.
     # - each evaluation vs random (lines up with 'vs_random_iterations')
     # A list that an older history lacks (train.py added it later) starts with one None per earlier
     # entry, so that the lists still line up.
@@ -2270,7 +2300,7 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
                                 'positions', 'simulations', 'unique_states'], num_iterations),
             (timing, ['selfplay_time', 'training_time', 'random_eval_time', 'network_eval_time',
                       'total_time', 'mcts'], num_iterations),
-            (training_history, ['win_rates', 'elo_gain', 'cumulative_elo', 'eval_results'], num_evals),
+            (training_history, ['win_rates', 'eval_results', 'eval_opponents', 'elo'], num_evals),
             (training_history, ['vs_random_win_rate', 'vs_random_elo', 'vs_random_attacker_wins',
                                 'vs_random_defender_wins', 'vs_random_total_draws', 'vs_random_results'],
              num_random_evals)]:
@@ -2313,7 +2343,8 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
                 attacker_sims, defender_sims = None, None
             # iteration_games collects all game records of this iteration, evaluation games included
             new_positions, iteration_games, selfplay_stats = generate_self_play_data(
-                agent, config, pool=worker_pool, attacker_sims=attacker_sims, defender_sims=defender_sims)
+                agent, config, pool=worker_pool, attacker_sims=attacker_sims,
+                defender_sims=defender_sims, iteration=iteration)
             attacker_game_wins = sum(record['winner'] == 'attackers' for record in iteration_games)
             defender_game_wins = sum(record['winner'] == 'defenders' for record in iteration_games)
             avg_game_length = float(np.mean([record['plies'] for record in iteration_games]))
@@ -2445,52 +2476,54 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
                 print(f"\n[3/4] Skipping random evaluation (every {config.eval_vs_random_frequency} iterations)")
                 eval_random_time = 0
             
-            # 4. Evaluate and update best network. The gap between evaluations grows in proportion
+            # 4. Evaluate against earlier networks. The gap between evaluations grows in proportion
             # to the iteration (the Elo grows roughly like its logarithm), but is at least
-            # eval_frequency.
+            # eval_frequency. Without saved earlier checkpoints there is nothing to play against.
             last_eval = (training_history['eval_iterations'] or [0])[-1]
             eval_interval = max(config.eval_frequency,
                                 int(config.eval_interval_growth * (iteration + 1)))
+            opponent_results, eval_network_time = [], 0
             if iteration + 1 - last_eval >= eval_interval:
-                print("\n[4/4] Evaluating new vs old network...")
+                print("\n[4/4] Evaluating against earlier networks...")
                 eval_network_start = time.time()
-                score_rate, eval_games = evaluate_networks(network, best_network, config,
-                                                           pool=worker_pool)
-                iteration_games += eval_games
+                opponent_results, eval_games = evaluate_vs_earlier(network, iteration + 1, config)
                 eval_network_time = time.time() - eval_network_start
-                print(f"Network evaluation time: {eval_network_time:.1f}s")
-                training_history['eval_iterations'].append(iteration + 1)
-                training_history['eval_results'].append(evaluation_summary(eval_games, config.rules))
-                training_history['win_rates'].append(score_rate)
-                
-                # Calculate ELO gain from this evaluation (using score that counts draws as 0.5)
-                elo_gain = calculate_elo_difference(score_rate)
-                training_history['elo_gain'].append(elo_gain)
-                
-                # Replace the best network if the Elo gain (from the score, draws counting as half
-                # a win) reaches the threshold
-                if elo_gain >= config.eval_min_elo:
-                    print(f"New network scores {100*score_rate:.1f}% - updating best network!")
-                    print(f"ELO gain: {elo_gain:+.1f} (new network vs previous best)")
-                    # Update cumulative ELO by adding this gain
-                    cumulative_elo += elo_gain
-                    # Clean state dict to remove _orig_mod. prefix from compiled network
-                    best_network.load_state_dict(clean_state_dict(network.state_dict()))
-                    # Save the new best model immediately
-                    save_checkpoint(best_network, optimizer, iteration + 1, config,
-                                  training_history, "best_model.pth")
-                else:
-                    print(f"New network scores {100*score_rate:.1f}% - keeping old network")
-                    print(f"ELO difference: {elo_gain:+.1f} (new network vs previous best, not applied)")
-                
-                # Record cumulative ELO (relative to iteration 0)
-                training_history['cumulative_elo'].append(cumulative_elo)
-                print(f"Cumulative ELO (vs iteration 0): {cumulative_elo:+.1f}")
+                if not opponent_results:
+                    print("No earlier checkpoint saved yet; evaluation skipped")
             else:
                 print(f"\n[4/4] Skipping network evaluation (next after {eval_interval} iterations "
                       f"since the last one, at iteration {last_eval})")
-                eval_network_time = 0
-            
+            if opponent_results:
+                iteration_games += eval_games
+                print(f"Network evaluation time: {eval_network_time:.1f}s")
+                training_history['eval_iterations'].append(iteration + 1)
+                training_history['eval_results'].append(evaluation_summary(eval_games, config.rules))
+                training_history['win_rates'].append(float(np.mean([game_score(record)
+                                                                    for record in eval_games])))
+                training_history['eval_opponents'].append(opponent_results)
+
+                # Refit the ELO curve to all evaluations against earlier networks (older histories
+                # also hold evaluations without opponents)
+                all_evaluations = list(zip(training_history['eval_iterations'],
+                                           training_history['eval_opponents']))
+                evaluations = [(i, opponents) for i, opponents in all_evaluations if opponents]
+                elo = fit_elo_curve(evaluations)
+                training_history['elo'] = [elo.get(i) if opponents else None
+                                           for i, opponents in all_evaluations]
+                best_iteration = max((i for i, _ in evaluations), key=elo.get)
+                print(f"ELO (fitted to all evaluations): {elo[iteration + 1]:+.0f}; "
+                      f"strongest network: iteration {best_iteration} ({elo[best_iteration]:+.0f})")
+
+                # best_model.pth is the network with the highest fitted ELO
+                best_path = os.path.join(config.checkpoint_dir,
+                                         f"checkpoint_iter_{best_iteration}.pth")
+                if best_iteration == iteration + 1:
+                    save_checkpoint(network, optimizer, iteration + 1, config, training_history,
+                                    "best_model.pth")
+                elif os.path.exists(best_path):
+                    shutil.copyfile(best_path,
+                                    os.path.join(config.checkpoint_dir, "best_model.pth"))
+
             # Calculate total iteration time
             iter_time = time.time() - iter_start_time
 
@@ -2548,14 +2581,16 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
             print(f"  Total:              {iter_time:6.1f}s")
             
             # Print ELO summary
-            if len(training_history['vs_random_elo']) > 0 or len(training_history['cumulative_elo']) > 0:
+            fitted = [(i, value) for i, value in zip(training_history['eval_iterations'],
+                                                     training_history['elo']) if value is not None]
+            if len(training_history['vs_random_elo']) > 0 or fitted:
                 print("\nELO Summary:")
                 if len(training_history['vs_random_elo']) > 0:
                     latest_random_elo = training_history['vs_random_elo'][-1]
                     print(f"  Current network vs Random: {latest_random_elo:+.0f} ELO")
-                if len(training_history['cumulative_elo']) > 0:
-                    print(f"  Best network vs Iteration 0: {cumulative_elo:+.0f} ELO")
-                    print(f"    (Chained through {len(training_history['cumulative_elo'])} evaluations)")
+                if fitted:
+                    print(f"  Iteration {fitted[-1][0]}: {fitted[-1][1]:+.0f} ELO (fitted to "
+                          f"{len(fitted)} evaluations against earlier networks)")
             print("-" * 70)
     
     finally:
@@ -2569,12 +2604,11 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     print("Training complete!")
     print("=" * 70)
     
-    # Final save. best_model.pth is not saved again here: it was saved when the best network last
-    # changed, together with the matching optimizer state and iteration.
+    # Final save. best_model.pth is not saved again here: it is updated at each evaluation.
     save_checkpoint(network, optimizer, config.num_iterations, config,
                    training_history, "final_model.pth")
-    
-    return network, best_network, training_history
+
+    return network, training_history
 
 
 # =============================================================================
