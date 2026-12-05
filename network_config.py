@@ -20,7 +20,13 @@ A NetworkConfig describes one of the architectures in tafl_network.py:
                                     a learned bias per square offset, then a feed-forward
                                     layer): every square sees every square in one block, also
                                     diagonally and far away. Ignores global_pool.
+                           "dense"  two fully connected layers over the whole flattened board
+                                    (channels x N x N -> dense_hidden -> channels x N x N): no
+                                    notion of neighbours or lines, and no weights shared between
+                                    squares. A network of only dense blocks gets a 1x1 stem, so
+                                    that no layer has a spatial kernel. Ignores global_pool.
     attention_heads      heads of the attention blocks (channels must be divisible by it)
+    dense_hidden         inner width of the dense blocks
     bottleneck           inner width of line/line3/thick blocks as a fraction of `channels`
     squeeze_excitation   squeeze-and-excitation in "res" blocks
     global_pool          "none", "every_other" or "all": blocks that add a bias computed from
@@ -47,7 +53,7 @@ from typing import List, Union
 
 from features import FeatureSpec
 
-BLOCK_KINDS = ("res", "line", "line3", "thick", "attention")
+BLOCK_KINDS = ("res", "line", "line3", "thick", "attention", "dense")
 POLICY_HEADS = ("dense", "conv", "bilinear")
 VALUE_HEADS = ("dense", "pooled")
 GLOBAL_POOL_MODES = ("none", "every_other", "all")
@@ -63,6 +69,7 @@ class NetworkConfig:
     global_pool_channels: int = 16
     tie_blocks: bool = False
     attention_heads: int = 4
+    dense_hidden: int = 256
     policy_head: str = "conv"
     policy_dense_channels: int = 2
     policy_bilinear_dim: int = 32

@@ -27,6 +27,12 @@ import torch
 from tafl import ENDINGS, policy_size
 from tafl_network import load_network, describe_network, count_parameters
 
+# ONNX Runtime's telemetry keeps a SQLite database in ~/.cache/Microsoft/DeveloperTools, opened by
+# every process. On a home directory shared by many nodes, one process shrinking its shared-memory
+# file killed others with SIGBUS (a dead self-play worker hung the run). Read when ONNX Runtime
+# starts, so this must be set before onnxruntime is imported anywhere.
+os.environ['ORT_DISABLE_TELEMETRY'] = '1'
+
 # The network's outputs in order (see tafl_network.py); clients can read them by name
 OUTPUT_NAMES = ['policy_logits', 'value', 'ending_logits', 'moves_left']
 

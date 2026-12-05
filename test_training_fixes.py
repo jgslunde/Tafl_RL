@@ -23,10 +23,13 @@ Tests for the training-pipeline fixes:
 18. The cached legal moves equal freshly generated ones.
 19. Checkpoints are written atomically, hold all settings and return their training history.
 20. The GUI takes the rule set, search settings and move limit from a checkpoint.
+21. Self-play plays a winning move without a search only with win_in_one_shortcut.
 
 Run with: python test_training_fixes.py (exit code 1 if a test fails)
 """
 
+import os
+import signal
 import sys
 from dataclasses import replace
 
@@ -636,6 +639,40 @@ def test_self_play_reuses_tree():
     return True
 
 
+def test_win_in_one_shortcut():
+    """With win_in_one_shortcut, the winning last move of a decided game is played without a search;
+    without it, every move of the game is searched."""
+    config = TrainingConfig()
+    config.num_games_per_iteration, config.num_workers, config.temp_dir = 1, 1, None
+    config.num_mcts_sims_attacker = config.num_mcts_sims_defender = 2
+    config.max_game_length = 300
+    config.network = NetworkConfig(channels=8, blocks=["res"])
+    searches = []
+    original_search = MCTS.search
+
+    def counting_search(self, game, **kwargs):
+        searches.append(game.current_player)
+        return original_search(self, game, **kwargs)
+
+    MCTS.search = counting_search
+    try:
+        for shortcut in (True, False):
+            config.win_in_one_shortcut = shortcut
+            for attempt in range(5):  # a game ended by the move limit has no winning move: play again
+                searches.clear()
+                record = generate_self_play_data(Agent(TaflNet(config.network, 7)), config)[1][0]
+                if record['ending'] != 'move_limit':
+                    break
+            assert record['ending'] != 'move_limit'
+            # The shortcut plays the first winning move it finds, which ends the game: only the last
+            # ply goes without a search
+            assert len(searches) == record['plies'] - shortcut, (shortcut, len(searches), record['plies'])
+    finally:
+        MCTS.search = original_search
+    print("  win-in-one shortcut: the winning move is played without a search only when it is on")
+    return True
+
+
 def test_self_play_vs_earlier():
     """Games against earlier networks: the opponents come from the window, the newest network plays
     both sides in turn, only its searches have noise, and only its moves are stored. With
@@ -740,6 +777,34 @@ def test_self_play_stops_workers():
         torch.compile = original_compile
         _stop_self_play.clear()
     print("  self-play: the remaining games stop, the pool closes")
+    return True
+
+
+def _killed_worker(*args):
+    """The self-play worker, except that game 6 kills its worker process (as SIGBUS did)."""
+    if args[10] == 6:  # game_idx
+        os.kill(os.getpid(), signal.SIGKILL)
+    return _play_self_play_game_worker(*args)
+
+
+def test_self_play_survives_killed_worker():
+    """A self-play worker killed by the system must not hang the iteration: self-play goes on with
+    the games already played and clears the stop event (multiprocessing.Pool waited forever)."""
+    import train
+    config = TrainingConfig()
+    config.num_games_per_iteration, config.num_workers, config.temp_dir = 8, 4, None
+    config.num_mcts_sims_attacker = config.num_mcts_sims_defender = 2
+    config.network = NetworkConfig(channels=8, blocks=["res"])
+    original_worker = train._play_self_play_game_worker
+    train._play_self_play_game_worker = _killed_worker
+    signal.alarm(300)  # a hang ends the test run instead of blocking it
+    try:
+        positions, games, stats = generate_self_play_data(Agent(TaflNet(config.network, 7)), config)
+        assert 1 <= len(games) < 8 and not _stop_self_play.is_set(), len(games)
+    finally:
+        signal.alarm(0)
+        train._play_self_play_game_worker = original_worker
+    print(f"  self-play: a killed worker ends the iteration with {len(games)} of 8 games")
     return True
 
 
@@ -950,8 +1015,9 @@ if __name__ == "__main__":
              test_unarmed_king_does_not_capture, test_rollout_value_sign,
              test_load_compatible_keeps_player_plane, test_sim_balancer_band, test_replay_buffer_symmetries,
              test_train_network_small_buffers, test_ending_boost, test_self_play_targets, test_mixed_search_sizes,
-             test_self_play_reuses_tree, test_self_play_vs_earlier, test_temperature_floor,
-             test_self_play_stops_workers,
+             test_self_play_reuses_tree, test_win_in_one_shortcut, test_self_play_vs_earlier,
+             test_temperature_floor,
+             test_self_play_stops_workers, test_self_play_survives_killed_worker,
              test_low_temperature_and_eval_mode,
              test_larger_board_networks, test_legal_move_cache,
              test_checkpoint_save_and_resume_history, test_gui_reads_checkpoint_settings,

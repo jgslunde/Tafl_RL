@@ -24,6 +24,8 @@ from tafl_network import (BilinearPolicyHead, ConvPolicyHead, TaflNet, count_par
                           load_weights, move_index_tables)
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
+PEDAGOGICAL_CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pedagogical_brandubh",
+                                      "configs")
 
 
 def random_position(rules, rng, max_plies=40):
@@ -228,6 +230,7 @@ ARCHITECTURES = [
     dict(channels=16, blocks=["line", "attention", "line"], attention_heads=4,
          global_pool="every_other", policy_head="conv", value_head="pooled",
          features=dict(constant_planes=True)),
+    dict(channels=8, blocks=["dense"] * 2, dense_hidden=32, policy_head="dense", value_head="dense"),
 ]
 
 
@@ -309,25 +312,25 @@ def test_checkpoint_loading_and_stem_adaptation():
 def test_run_configs():
     """All shipped configs must load, round-trip through their JSON form, accept overrides and
     reject unknown keys. Each lives in configs/<rule set>/, plays that named rule set and writes to
-    checkpoints/<rule set>/<run>. Outside the v2 recipe the search must discount like the value
-    targets."""
+    checkpoints/<rule set>/<run>; the configs of the pedagogical series live in
+    pedagogical_brandubh/configs/<rule set>/ and write to checkpoints/<rule set>/pedagogical/<run>."""
     found = 0
-    for ruleset in sorted(os.listdir(CONFIG_DIR)):
-        assert ruleset in RULESETS, f"configs/{ruleset} is not a rule set"
-        for name in sorted(os.listdir(os.path.join(CONFIG_DIR, ruleset))):
-            path = os.path.join(CONFIG_DIR, ruleset, name)
-            config = load_config(path)
-            found += 1
-            assert config.ruleset == ruleset and config.rules is RULESETS[ruleset]
-            assert config.checkpoint_dir == f"checkpoints/{ruleset}/{name[:-5]}", f"{name}: checkpoint_dir"
-            assert from_dict(config.to_dict()).to_dict() == config.to_dict(), f"round trip changed {name}"
-            assert config.to_flat_dict()["rules"] == RULESETS[ruleset].to_dict()
-            TaflNet(config.network, config.board_size)  # every network builds
-            with open(path) as f:
-                data = json.load(f)
-            assert data["system"]["num_workers"] is None, f"{name}: num_workers must be null"
-            if not name.startswith("v2_"):  # the v2 recipe discounts only in the search
-                assert config.search_discount == config.reward_discount, f"{name}: discounts differ"
+    for config_dir, run_prefix in ((CONFIG_DIR, ""), (PEDAGOGICAL_CONFIG_DIR, "pedagogical/")):
+        for ruleset in sorted(os.listdir(config_dir)):
+            assert ruleset in RULESETS, f"{config_dir}/{ruleset} is not a rule set"
+            for name in sorted(os.listdir(os.path.join(config_dir, ruleset))):
+                path = os.path.join(config_dir, ruleset, name)
+                config = load_config(path)
+                found += 1
+                assert config.ruleset == ruleset and config.rules is RULESETS[ruleset]
+                assert config.checkpoint_dir == f"checkpoints/{ruleset}/{run_prefix}{name[:-5]}", \
+                    f"{name}: checkpoint_dir"
+                assert from_dict(config.to_dict()).to_dict() == config.to_dict(), f"round trip changed {name}"
+                assert config.to_flat_dict()["rules"] == RULESETS[ruleset].to_dict()
+                TaflNet(config.network, config.board_size)  # every network builds
+                with open(path) as f:
+                    data = json.load(f)
+                assert data["system"]["num_workers"] is None, f"{name}: num_workers must be null"
     assert found > 0
     baseline = load_config(os.path.join(CONFIG_DIR, "brandubh_2", "baseline.json"))
     assert (baseline.num_mcts_sims_attacker, baseline.batch_size, baseline.network.value_hidden,

@@ -19,6 +19,8 @@ Other documents in the repository:
 - `FUTURE_IMPROVEMENTS.md` collects ideas that have not been tried yet. It was written in October
   2026, and a few of its items have been done since.
 - `analysis/README.md` covers the opening books and other analyses of trained networks.
+- `pedagogical_brandubh/README.md` plans a series of Brandubh runs that adds one training concept
+  at a time, starting from the simplest setup.
 
 
 ## Getting started
@@ -38,7 +40,10 @@ everything to `checkpoints/<rule set>/<run>/`. The usual way to start one is `ru
     screen -S cph ./run.sh copenhagen baseline
 
 `run.sh` starts 64 self-play workers and lets training use 64 threads; change the numbers at the
-top of the script to fit the node. Any further arguments go to `run_training.py`:
+top of the script to fit the node. It first copies the Python installation and `.venv` to
+`/dev/shm/<user>_tafl_env` on the node (1.5 GB, about 40 s the first time) and runs from there, so
+that no program file is read from the shared file system during a run. Any further arguments go
+to `run_training.py`:
 
     ./run.sh copenhagen baseline --set self_play.num_iterations=50
     ./run.sh copenhagen baseline --resume checkpoints/copenhagen/baseline/checkpoint_iter_120.pth
@@ -97,17 +102,23 @@ and an evaluation against earlier networks. The log marks them `[1/4]` to `[4/4]
 Before self-play, the main process exports the current network to a temporary ONNX file. Each
 worker loads that file into ONNX Runtime on a single thread. For the one-position calls that the
 search makes, this is about three times faster than compiled PyTorch, and nothing needs to be
-compiled. The pool starts up to twice `num_games_per_iteration` games and stops the rest once
+compiled. Self-play starts up to twice `num_games_per_iteration` games and stops the rest once
 enough have finished. This keeps every worker busy until the end, at the cost of losing a few
-long games that were still running.
+long games that were still running. If the system kills a worker, the iteration goes on with the
+games already finished, with a warning; in an evaluation the run stops with an error.
+
+ONNX Runtime's telemetry is switched off (`ORT_DISABLE_TELEMETRY` in `convert_to_onnx.py`). It
+keeps a database in `~/.cache/Microsoft/DeveloperTools`, opened by every process. On a home
+directory shared by many nodes, it killed workers with SIGBUS.
 
 A game goes like this:
 
 1. In half of the games the first 2, 4, 6 or 8 plies are uniformly random moves
    (`use_random_opening_moves`). They are not stored. They put the network in positions its own
    play would never choose.
-2. Before every move the worker checks whether some move wins at once. If one does, it is
-   played without a search and stored with that move as the whole policy and a value of +1.
+2. Before every move the worker checks whether some move wins at once
+   (`win_in_one_shortcut`, on by default). If one does, it is played without a search and stored
+   with that move as the whole policy and a value of +1.
 3. Otherwise the side to move searches. With `full_search_share` below 1, only that share of the
    moves gets a full search (`num_mcts_sims_attacker` or `_defender` simulations, with root
    noise), and only those positions are stored. The other moves get a cheap search of

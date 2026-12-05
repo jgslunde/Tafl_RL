@@ -177,12 +177,36 @@ class AttentionBlock(nn.Module):
         return tokens.transpose(1, 2).reshape(b, c, n, n)
 
 
+class DenseBlock(nn.Module):
+    """
+    Two fully connected layers over the whole flattened board, with a residual add: every input
+    number can affect every output number, but nothing is shared between squares, so a pattern
+    learned in one place of the board must be learned again everywhere else.
+    """
+
+    def __init__(self, channels: int, board_size: int, hidden: int):
+        super().__init__()
+        size = channels * board_size * board_size
+        self.fc1 = nn.Linear(size, hidden, bias=False)
+        self.bn1 = nn.BatchNorm1d(hidden)
+        self.fc2 = nn.Linear(hidden, size, bias=False)
+        self.bn2 = nn.BatchNorm1d(size)
+
+    def forward(self, x):
+        h = F.relu(self.bn1(self.fc1(x.flatten(1))))
+        h = self.bn2(self.fc2(h))
+        return F.relu(x + h.view_as(x))
+
+
 def make_block(kind: str, config: NetworkConfig, board_size: int, global_pool_channels: int) -> nn.Module:
-    """One trunk block; attention blocks ignore global pooling (they see the whole board anyway)."""
+    """One trunk block; attention and dense blocks ignore global pooling (they see the whole board
+    anyway)."""
     if kind == "res":
         return ResBlock(config.channels, config.squeeze_excitation, global_pool_channels)
     if kind == "attention":
         return AttentionBlock(config.channels, board_size, config.attention_heads)
+    if kind == "dense":
+        return DenseBlock(config.channels, board_size, config.dense_hidden)
     return LineBlock(config.channels, board_size, kind, config.bottleneck, global_pool_channels)
 
 
@@ -326,7 +350,12 @@ class TaflNet(nn.Module):
         self.input_channels = config.features.num_planes
         c, n = config.channels, board_size
 
-        self.stem = _conv_bn(self.input_channels, c, 3, 1)
+        # A network of only dense blocks has no spatial kernel anywhere: its stem is a 1x1 conv,
+        # i.e. the same linear map applied to the input planes of each square
+        if set(config.blocks) == {"dense"}:
+            self.stem = _conv_bn(self.input_channels, c, 1, 0)
+        else:
+            self.stem = _conv_bn(self.input_channels, c, 3, 1)
 
         def pool_channels(i: int) -> int:
             use = (config.global_pool == "all"

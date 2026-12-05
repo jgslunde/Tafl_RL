@@ -25,6 +25,8 @@ from datetime import datetime
 from typing import List, Tuple, Dict, Optional
 import numpy as np
 import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from functools import partial
 from scipy.optimize import minimize
 
@@ -522,16 +524,8 @@ def evaluation_summary(games: List[dict], rules) -> dict:
 # =============================================================================
 
 # Set by generate_self_play_data once it has enough games: the workers then stop their games and
-# return None. The forked pool workers inherit this event, so it needs no passing around.
+# return None. The forked workers inherit this event, so it needs no passing around.
 _stop_self_play = mp.Event()
-
-
-def _play_self_play_game_worker_wrapper(args):
-    """
-    Wrapper for _play_self_play_game_worker that unpacks tuple arguments.
-    Required for pool.imap_unordered() which passes a single argument.
-    """
-    return _play_self_play_game_worker(*args)
 
 
 def _play_self_play_game_worker(network_path, network_config, rules,
@@ -541,7 +535,7 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                                 track_unique_states=False, use_random_opening_moves=False, max_game_length=500,
                                 search_discount=1.0, full_search_share=1.0, cheap_search_sims=60,
                                 temperature_floor=0.0, root_fpu_reduction=None, reuse_tree=False,
-                                opponent=None, network_side=0):
+                                opponent=None, network_side=0, win_in_one_shortcut=True):
     """
     Worker function for parallel self-play game generation.
     Must be at module level for multiprocessing. Imports torch inside to avoid pickling issues.
@@ -579,6 +573,8 @@ def _play_self_play_game_worker(network_path, network_config, rules,
         opponent: (ONNX file, iteration) of an earlier network, or None for self-play
         network_side: The side the network of network_path plays against `opponent` (0 attacker,
                       1 defender)
+        win_in_one_shortcut: Play a move that wins at once without a search, and store it as the
+                             whole policy with value +1
 
     Returns:
         dict with game data and MCTS timing information, or None if _stop_self_play was set
@@ -697,7 +693,7 @@ def _play_self_play_game_worker(network_path, network_config, rules,
             
             # Check for mate-in-1 (winning move in current position)
             mate_in_1_move = None
-            legal_moves = game.get_legal_moves()
+            legal_moves = game.get_legal_moves() if win_in_one_shortcut else []
             for test_move in legal_moves:
                 # Clone game and test the move
                 test_game = game.clone()
@@ -878,7 +874,7 @@ def _export_for_workers(network: nn.Module, config: TrainingConfig) -> str:
     return path
 
 
-def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
+def generate_self_play_data(agent: Agent, config: TrainingConfig,
                            attacker_sims: int = None, defender_sims: int = None,
                            iteration: int = 0) -> Tuple[Tuple, List[dict], dict]:
     """
@@ -892,8 +888,6 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
     Args:
         agent: Agent to use for self-play
         config: Training configuration
-        pool: Optional multiprocessing pool to use (if None, creates temporary pool). It is closed at
-              the end (its workers exit), so the caller must create a new one.
         attacker_sims: Override for attacker simulation count (uses config value if None)
         defender_sims: Override for defender simulation count (uses config value if None)
         iteration: The iteration of the agent's network (the checkpoint it was saved as)
@@ -947,48 +941,43 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig, pool=None,
                         config.use_random_opening_moves, config.max_game_length, config.search_discount,
                         config.full_search_share, config.cheap_search_sims, config.temperature_floor,
                         config.root_fpu_reduction, config.reuse_tree, game_opponents[game_idx],
-                        game_idx % 2)
+                        game_idx % 2, config.win_in_one_shortcut)
                        for game_idx in range(num_tasks)]
 
-        # Play games in parallel. imap_unordered with chunksize=1 hands out one game at a time, and once
-        # num_games_per_iteration games are done the games still running are stopped. This keeps every
-        # worker busy until the end (waiting for the last games instead leaves ~10-18 % of worker time
-        # idle). The cost is a small bias against long games, since a long game started late is more
-        # likely to be stopped: with ~4 games per worker about a third to a half of the draws are lost;
-        # the bias roughly halves with each doubling of the games per worker.
-        # The games are stopped through _stop_self_play, not by killing the workers: a worker killed
-        # while sending its result leaves half a message in the result pipe, and the pool then waits
-        # forever for the rest. After the event is set, each worker returns None within one move, and
-        # the remaining tasks return None at once; all of them are read and thrown away. Then the pool
-        # is closed, not terminated: Pool.terminate() (Python 3.10) first takes the task queue lock,
-        # which an idle worker holds while it waits for a task, so it can block once the queue is empty.
+        # Play games in parallel. Each worker takes the next game when it finishes one, and once
+        # num_games_per_iteration games are done the games still running are stopped and the rest
+        # never start. This keeps every worker busy until the end (waiting for the last games
+        # instead leaves ~10-18 % of worker time idle). The cost is a small bias against long games,
+        # since a long game started late is more likely to be stopped: with ~4 games per worker about
+        # a third to a half of the draws are lost; the bias roughly halves with each doubling of the
+        # games per worker. The games are stopped through _stop_self_play, not by killing the
+        # workers: each returns None within one move.
+        # A worker killed by the system (SIGBUS, out of memory) loses its game. ProcessPoolExecutor
+        # reports that (BrokenProcessPool), where multiprocessing.Pool waits for the game forever;
+        # the iteration then goes on with the games already played.
         if config.num_workers > 1:
-            run_pool = pool if pool is not None else mp.Pool(processes=config.num_workers, maxtasksperchild=10)
+            executor = ProcessPoolExecutor(config.num_workers, mp_context=mp.get_context('fork'))
             game_results = []
             try:
-                for result in run_pool.imap_unordered(_play_self_play_game_worker_wrapper, worker_args, chunksize=1):
-                    if result is None or len(game_results) == config.num_games_per_iteration:
-                        continue
-                    game_results.append(result)
+                futures = [executor.submit(_play_self_play_game_worker, *args) for args in worker_args]
+                for future in as_completed(futures):
+                    game_results.append(future.result())
                     # Progress indicator at 25%, 50%, and 75% completion
                     if len(game_results) in (config.num_games_per_iteration // 4, config.num_games_per_iteration // 2,
                                              3 * config.num_games_per_iteration // 4):
                         print(f"  Progress: {len(game_results)}/{config.num_games_per_iteration} games")
                     if len(game_results) == config.num_games_per_iteration:
                         print(f"  Reached {config.num_games_per_iteration} games, stopping the remaining games...")
-                        _stop_self_play.set()
-                run_pool.close()
-                run_pool.join()
-            except Exception as e:
-                print(f"\nError during self-play: {e}", file=sys.stderr, flush=True)
-                run_pool.terminate()
-                run_pool.join()
-                raise
+                        break
+            except BrokenProcessPool:
+                if not game_results:
+                    raise
+                print(f"  Warning: a self-play worker was killed by the system; the iteration goes on "
+                      f"with the {len(game_results)} games already played", file=sys.stderr, flush=True)
             finally:
+                _stop_self_play.set()
+                executor.shutdown(wait=True, cancel_futures=True)
                 _stop_self_play.clear()
-                # Collect the exited workers' file descriptors before the next pool is created
-                import gc
-                gc.collect()
         else:
             game_results = [_play_self_play_game_worker(*args) for args in worker_args[:config.num_games_per_iteration]]
     finally:
@@ -1523,7 +1512,7 @@ def fit_elo_curve(evaluations: List[Tuple[int, List[list]]],
 
 
 def evaluate_vs_random(network: nn.Module, config: TrainingConfig,
-                       num_games: int = 10, pool=None) -> Dict[str, float]:
+                       num_games: int = 10) -> Dict[str, float]:
     """
     Evaluate network against random player.
     Uses multiprocessing to parallelize evaluation games.
@@ -1532,7 +1521,6 @@ def evaluate_vs_random(network: nn.Module, config: TrainingConfig,
         network: neural network to evaluate
         config: training configuration
         num_games: number of games to play (will play num_games as each color)
-        pool: Optional multiprocessing pool to use (if None, creates temporary pool)
 
     Returns:
         dict with 'total_wins', 'total_draws', 'total_losses', 'total_games',
@@ -1575,21 +1563,15 @@ def evaluate_vs_random(network: nn.Module, config: TrainingConfig,
             search_discount=config.search_discount
         )
         
-        # Play games in parallel
-        # Both colours are submitted before waiting, so all workers stay busy instead of
-        # running the two halves one after the other.
+        # Play games in parallel. Both colours are submitted before waiting, so all workers stay
+        # busy instead of running the two halves one after the other. A worker killed by the system
+        # stops the run with BrokenProcessPool (see generate_self_play_data).
         if config.num_workers > 1:
-            if pool is not None:
-                # Use provided persistent pool
-                attacker_async = pool.map_async(worker_func_attacker, range(num_games), chunksize=1)
-                defender_async = pool.map_async(worker_func_defender, range(num_games), chunksize=1)
-                attacker_results, defender_results = attacker_async.get(), defender_async.get()
-            else:
-                # Create temporary pool (for backward compatibility)
-                with mp.Pool(processes=config.num_workers, maxtasksperchild=10) as temp_pool:
-                    attacker_async = temp_pool.map_async(worker_func_attacker, range(num_games), chunksize=1)
-                    defender_async = temp_pool.map_async(worker_func_defender, range(num_games), chunksize=1)
-                    attacker_results, defender_results = attacker_async.get(), defender_async.get()
+            with ProcessPoolExecutor(config.num_workers, mp_context=mp.get_context('fork')) as executor:
+                attacker_futures = [executor.submit(worker_func_attacker, i) for i in range(num_games)]
+                defender_futures = [executor.submit(worker_func_defender, i) for i in range(num_games)]
+                attacker_results = [future.result() for future in attacker_futures]
+                defender_results = [future.result() for future in defender_futures]
         else:
             # Single-threaded fallback
             attacker_results = [worker_func_attacker(i) for i in range(num_games)]
@@ -1746,9 +1728,10 @@ def evaluate_vs_earlier(network: nn.Module, iteration: int,
                          fpu_reduction=config.eval_fpu_reduction,
                          max_moves=config.max_game_length, search_discount=config.search_discount)
         tasks = [(paths[1 + o], attacker) for o, attacker in zip(game_opponents, game_attackers)]
+        # A worker killed by the system stops the run with BrokenProcessPool
         if config.num_workers > 1:
-            with mp.Pool(processes=config.num_workers, maxtasksperchild=10) as pool:
-                results = pool.starmap(worker, tasks, chunksize=1)
+            with ProcessPoolExecutor(config.num_workers, mp_context=mp.get_context('fork')) as executor:
+                results = list(executor.map(worker, *zip(*tasks)))
         else:
             results = [worker(*task) for task in tasks]
     finally:
@@ -2307,298 +2290,273 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
         for key in keys:
             lists.setdefault(key, [None] * length)
 
-    # Create persistent worker pool to avoid file descriptor leaks
-    # Use maxtasksperchild to periodically recycle workers and free resources
-    worker_pool = None
-    if config.num_workers > 1:
-        print(f"Creating persistent worker pool with {config.num_workers} workers...")
-        worker_pool = mp.Pool(processes=config.num_workers, maxtasksperchild=50)
-    
-    try:
-        # Main training loop
-        for iteration in range(start_iteration, config.num_iterations):
-            iter_start_time = time.time()
-            
-            print("\n" + "=" * 70)
-            print(f"Iteration {iteration + 1}/{config.num_iterations} - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-            print("=" * 70)
-            
-            # Recreate worker pool (self-play terminates it at the end of each iteration)
-            if config.num_workers > 1 and worker_pool is None:
-                print(f"Recreating worker pool with {config.num_workers} workers...")
-                worker_pool = mp.Pool(processes=config.num_workers, maxtasksperchild=50)
+    # Main training loop
+    for iteration in range(start_iteration, config.num_iterations):
+        iter_start_time = time.time()
+        
+        print("\n" + "=" * 70)
+        print(f"Iteration {iteration + 1}/{config.num_iterations} - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print("=" * 70)
 
-            # 1. Self-play
-            print("\n[1/4] Self-play game generation...")
-            selfplay_start = time.time()
-            agent = Agent(network,
-                         num_simulations=config.num_mcts_simulations,
-                         c_puct=config.c_puct,
-                         device=config.device)
+        # 1. Self-play
+        print("\n[1/4] Self-play game generation...")
+        selfplay_start = time.time()
+        agent = Agent(network,
+                     num_simulations=config.num_mcts_simulations,
+                     c_puct=config.c_puct,
+                     device=config.device)
 
-            # Get current simulation counts (dynamic, or None for the fixed counts in config)
-            if sim_balancer is not None:
-                attacker_sims, defender_sims = sim_balancer.get_simulation_counts()
-            else:
-                attacker_sims, defender_sims = None, None
-            # iteration_games collects all game records of this iteration, evaluation games included
-            new_positions, iteration_games, selfplay_stats = generate_self_play_data(
-                agent, config, pool=worker_pool, attacker_sims=attacker_sims,
-                defender_sims=defender_sims, iteration=iteration)
-            attacker_game_wins = sum(record['winner'] == 'attackers' for record in iteration_games)
-            defender_game_wins = sum(record['winner'] == 'defenders' for record in iteration_games)
-            avg_game_length = float(np.mean([record['plies'] for record in iteration_games]))
-            selfplay_endings = {ending: sum(game['ending'] == ending for game in iteration_games)
-                                for ending in config.rules.endings()}
-            selfplay_time = time.time() - selfplay_start
+        # Get current simulation counts (dynamic, or None for the fixed counts in config)
+        if sim_balancer is not None:
+            attacker_sims, defender_sims = sim_balancer.get_simulation_counts()
+        else:
+            attacker_sims, defender_sims = None, None
+        # iteration_games collects all game records of this iteration, evaluation games included
+        new_positions, iteration_games, selfplay_stats = generate_self_play_data(
+            agent, config, attacker_sims=attacker_sims, defender_sims=defender_sims,
+            iteration=iteration)
+        attacker_game_wins = sum(record['winner'] == 'attackers' for record in iteration_games)
+        defender_game_wins = sum(record['winner'] == 'defenders' for record in iteration_games)
+        avg_game_length = float(np.mean([record['plies'] for record in iteration_games]))
+        selfplay_endings = {ending: sum(game['ending'] == ending for game in iteration_games)
+                            for ending in config.rules.endings()}
+        selfplay_time = time.time() - selfplay_start
 
-            # generate_self_play_data closed the pool (so its workers hold no memory during training).
-            # It is recreated at the start of the next iteration; evaluation uses its own pools.
-            worker_pool = None
-            
-            # Calculate draws from self-play
-            total_games = config.num_games_per_iteration
-            draws = total_games - attacker_game_wins - defender_game_wins
-            
-            # Update simulation balancer based on win rates
-            if sim_balancer is not None:
-                sim_balancer.update(attacker_game_wins, defender_game_wins, draws)
-                new_attacker_sims, new_defender_sims = sim_balancer.get_simulation_counts()
-                print(f"Simulation counts adjusted: Attacker {attacker_sims} -> {new_attacker_sims}, "
-                      f"Defender {defender_sims} -> {new_defender_sims}")
-                training_history.setdefault('sim_counts', []).append([new_attacker_sims, new_defender_sims])
+        # Calculate draws from self-play
+        total_games = config.num_games_per_iteration
+        draws = total_games - attacker_game_wins - defender_game_wins
+        
+        # Update simulation balancer based on win rates
+        if sim_balancer is not None:
+            sim_balancer.update(attacker_game_wins, defender_game_wins, draws)
+            new_attacker_sims, new_defender_sims = sim_balancer.get_simulation_counts()
+            print(f"Simulation counts adjusted: Attacker {attacker_sims} -> {new_attacker_sims}, "
+                  f"Defender {defender_sims} -> {new_defender_sims}")
+            training_history.setdefault('sim_counts', []).append([new_attacker_sims, new_defender_sims])
 
-            # Update win rate tracker with actual game results
-            if config.use_dynamic_boosting:
-                win_rate_tracker.update(attacker_game_wins, defender_game_wins)
-                training_history.setdefault('win_rate_smoothed', []).append(
-                    [win_rate_tracker.attacker_wins_smooth, win_rate_tracker.defender_wins_smooth])
-                attacker_boost, defender_boost = win_rate_tracker.get_boost_factors()
-                attacker_rate, defender_rate = win_rate_tracker.get_win_rates()
-                print(f"Win rates (smoothed): Attacker {attacker_rate:.1%}, Defender {defender_rate:.1%}")
-                ratio = attacker_boost / defender_boost if defender_boost > 0 else float('inf')
-                print(
-                    f"Dynamic loss boosts: Attacker {attacker_boost:.2f}x, "
-                    f"Defender {defender_boost:.2f}x (ratio {ratio:.2f}x)"
-                )
-            else:
-                attacker_boost = config.attacker_win_loss_boost
-                defender_boost = 1.0
+        # Update win rate tracker with actual game results
+        if config.use_dynamic_boosting:
+            win_rate_tracker.update(attacker_game_wins, defender_game_wins)
+            training_history.setdefault('win_rate_smoothed', []).append(
+                [win_rate_tracker.attacker_wins_smooth, win_rate_tracker.defender_wins_smooth])
+            attacker_boost, defender_boost = win_rate_tracker.get_boost_factors()
+            attacker_rate, defender_rate = win_rate_tracker.get_win_rates()
+            print(f"Win rates (smoothed): Attacker {attacker_rate:.1%}, Defender {defender_rate:.1%}")
+            ratio = attacker_boost / defender_boost if defender_boost > 0 else float('inf')
+            print(
+                f"Dynamic loss boosts: Attacker {attacker_boost:.2f}x, "
+                f"Defender {defender_boost:.2f}x (ratio {ratio:.2f}x)"
+            )
+        else:
+            attacker_boost = config.attacker_win_loss_boost
+            defender_boost = 1.0
+        
+        # Add to main replay buffer
+        replay_buffer.add(*new_positions)
+        
+        print(f"Replay buffer size: {len(replay_buffer)}")
+        print(f"Self-play time: {selfplay_time:.1f}s")
+        
+        # 2. Train network
+        if len(replay_buffer) >= config.min_buffer_size:
+            if config.use_stepping_lr:
+                # LR for this iteration: lr_step_values[k], with k the number of step iterations already
+                # completed. A step at 100 applies from iteration 101 on (as printed, counting from 1).
+                step_idx = sum(iteration >= step_iter for step_iter in config.lr_step_iterations)
+                for param_group in optimizer.param_groups:
+                    param_group['lr'] = config.lr_step_values[step_idx]
+
+            print(f"\n[2/4] Training network for {config.num_epochs} epochs...")
+            training_start = time.time()
+            # The ending boost is there to help the network discover an ending, so it stops
+            # after iteration ending_boost_until and later losses are not weighted by it
+            boost_on = iteration + 1 <= config.ending_boost_until
+            ending_boost = config.ending_boost if boost_on else {}
+            losses = train_network(network, replay_buffer, optimizer, config,
+                                 attacker_boost=attacker_boost,
+                                 defender_boost=defender_boost,
+                                 ending_boost=ending_boost)
+            training_time = time.time() - training_start
             
-            # Add to main replay buffer
-            replay_buffer.add(*new_positions)
-            
-            print(f"Replay buffer size: {len(replay_buffer)}")
-            print(f"Self-play time: {selfplay_time:.1f}s")
-            
-            # 2. Train network
-            if len(replay_buffer) >= config.min_buffer_size:
-                if config.use_stepping_lr:
-                    # LR for this iteration: lr_step_values[k], with k the number of step iterations already
-                    # completed. A step at 100 applies from iteration 101 on (as printed, counting from 1).
-                    step_idx = sum(iteration >= step_iter for step_iter in config.lr_step_iterations)
+            print(f"Training time: {training_time:.1f}s")
+            print(f"\nFinal Summary (averaged over all epochs):")
+            for prefix, name in (('', 'Training  '), ('val_', 'Validation')):
+                print(f"  {name} - Policy: {losses[prefix + 'policy_loss']:.4f}, "
+                      f"Value: {losses[prefix + 'value_loss']:.4f}, "
+                      f"Ending: {losses[prefix + 'ending_loss']:.4f}, "
+                      f"Moves left: {losses[prefix + 'moves_left_loss']:.4f}, "
+                      f"L2: {losses[prefix + 'l2_loss']:.6f}, "
+                      f"Total: {losses[prefix + 'total_loss']:.4f}")
+            print(f"  Gradients  - Policy: {losses['policy_grad']:.4f}, Value: {losses['value_grad']:.4f}")
+
+            # Get current learning rate
+            current_lr = optimizer.param_groups[0]['lr']
+            print(f"\nLearning rate: {current_lr:.6f}")  # the one used in this iteration
+
+            # Exponential learning rate decay for the next iteration (stepping LR is set before training)
+            if not config.use_stepping_lr:
+                scheduler.step()
+                # Apply learning rate floor
+                if optimizer.param_groups[0]['lr'] < config.lr_floor:
                     for param_group in optimizer.param_groups:
-                        param_group['lr'] = config.lr_step_values[step_idx]
-
-                print(f"\n[2/4] Training network for {config.num_epochs} epochs...")
-                training_start = time.time()
-                # The ending boost is there to help the network discover an ending, so it stops
-                # after iteration ending_boost_until and later losses are not weighted by it
-                boost_on = iteration + 1 <= config.ending_boost_until
-                ending_boost = config.ending_boost if boost_on else {}
-                losses = train_network(network, replay_buffer, optimizer, config,
-                                     attacker_boost=attacker_boost,
-                                     defender_boost=defender_boost,
-                                     ending_boost=ending_boost)
-                training_time = time.time() - training_start
-                
-                print(f"Training time: {training_time:.1f}s")
-                print(f"\nFinal Summary (averaged over all epochs):")
-                for prefix, name in (('', 'Training  '), ('val_', 'Validation')):
-                    print(f"  {name} - Policy: {losses[prefix + 'policy_loss']:.4f}, "
-                          f"Value: {losses[prefix + 'value_loss']:.4f}, "
-                          f"Ending: {losses[prefix + 'ending_loss']:.4f}, "
-                          f"Moves left: {losses[prefix + 'moves_left_loss']:.4f}, "
-                          f"L2: {losses[prefix + 'l2_loss']:.6f}, "
-                          f"Total: {losses[prefix + 'total_loss']:.4f}")
-                print(f"  Gradients  - Policy: {losses['policy_grad']:.4f}, Value: {losses['value_grad']:.4f}")
-
-                # Get current learning rate
-                current_lr = optimizer.param_groups[0]['lr']
-                print(f"\nLearning rate: {current_lr:.6f}")  # the one used in this iteration
-
-                # Exponential learning rate decay for the next iteration (stepping LR is set before training)
-                if not config.use_stepping_lr:
-                    scheduler.step()
-                    # Apply learning rate floor
-                    if optimizer.param_groups[0]['lr'] < config.lr_floor:
-                        for param_group in optimizer.param_groups:
-                            param_group['lr'] = config.lr_floor
-            else:
-                print(f"\n[2/4] Skipping training: buffer size {len(replay_buffer)} < "
-                      f"minimum {config.min_buffer_size}")
-                training_time = 0
-                losses = dict.fromkeys(LOSS_KEYS)  # None in the training history
-                current_lr = optimizer.param_groups[0]['lr']
+                        param_group['lr'] = config.lr_floor
+        else:
+            print(f"\n[2/4] Skipping training: buffer size {len(replay_buffer)} < "
+                  f"minimum {config.min_buffer_size}")
+            training_time = 0
+            losses = dict.fromkeys(LOSS_KEYS)  # None in the training history
+            current_lr = optimizer.param_groups[0]['lr']
+        
+        # 3. Evaluate vs random player (only if 100% win rate not yet achieved)
+        if not achieved_100_percent_vs_random and (iteration + 1) % config.eval_vs_random_frequency == 0:
+            print("\n[3/4] Evaluating vs Random player...")
+            eval_random_start = time.time()
+            random_eval = evaluate_vs_random(network, config,
+                                            num_games=config.eval_vs_random_games)
+            eval_random_time = time.time() - eval_random_start
+            iteration_games += random_eval['games']
+            print(f"Random evaluation time: {eval_random_time:.1f}s")
+            training_history['vs_random_iterations'].append(iteration + 1)
+            training_history['vs_random_results'].append(
+                evaluation_summary(random_eval['games'], config.rules))
+            training_history['vs_random_win_rate'].append(random_eval['win_rate'])
+            training_history['vs_random_elo'].append(random_eval['elo_diff'])
+            training_history['vs_random_attacker_wins'].append(random_eval['attacker_wins'])
+            training_history['vs_random_defender_wins'].append(random_eval['defender_wins'])
+            training_history['vs_random_total_draws'].append(random_eval['total_draws'])
             
-            # 3. Evaluate vs random player (only if 100% win rate not yet achieved)
-            if not achieved_100_percent_vs_random and (iteration + 1) % config.eval_vs_random_frequency == 0:
-                print("\n[3/4] Evaluating vs Random player...")
-                eval_random_start = time.time()
-                random_eval = evaluate_vs_random(network, config, 
-                                                num_games=config.eval_vs_random_games,
-                                                pool=worker_pool)
-                eval_random_time = time.time() - eval_random_start
-                iteration_games += random_eval['games']
-                print(f"Random evaluation time: {eval_random_time:.1f}s")
-                training_history['vs_random_iterations'].append(iteration + 1)
-                training_history['vs_random_results'].append(
-                    evaluation_summary(random_eval['games'], config.rules))
-                training_history['vs_random_win_rate'].append(random_eval['win_rate'])
-                training_history['vs_random_elo'].append(random_eval['elo_diff'])
-                training_history['vs_random_attacker_wins'].append(random_eval['attacker_wins'])
-                training_history['vs_random_defender_wins'].append(random_eval['defender_wins'])
-                training_history['vs_random_total_draws'].append(random_eval['total_draws'])
-                
-                # Check if 100% score achieved (win_rate now includes draws as 0.5)
-                # For 100% milestone, we want actual 100% wins (no draws or losses)
-                perfect_score = (random_eval['total_wins'] == random_eval['total_games'])
-                if perfect_score:
-                    achieved_100_percent_vs_random = True
-                    print("\n" + "=" * 70)
-                    print("🎉 MILESTONE: Achieved 100% win rate vs random player!")
-                    print("No longer evaluating vs random for remaining iterations.")
-                    print("=" * 70)
-            elif achieved_100_percent_vs_random:
-                print("\n[3/4] Skipping random evaluation (100% win rate already achieved)")
-                eval_random_time = 0
-            else:
-                print(f"\n[3/4] Skipping random evaluation (every {config.eval_vs_random_frequency} iterations)")
-                eval_random_time = 0
-            
-            # 4. Evaluate against earlier networks. The gap between evaluations grows in proportion
-            # to the iteration (the Elo grows roughly like its logarithm), but is at least
-            # eval_frequency. Without saved earlier checkpoints there is nothing to play against.
-            last_eval = (training_history['eval_iterations'] or [0])[-1]
-            eval_interval = max(config.eval_frequency,
-                                int(config.eval_interval_growth * (iteration + 1)))
-            opponent_results, eval_network_time = [], 0
-            if iteration + 1 - last_eval >= eval_interval:
-                print("\n[4/4] Evaluating against earlier networks...")
-                eval_network_start = time.time()
-                opponent_results, eval_games = evaluate_vs_earlier(network, iteration + 1, config)
-                eval_network_time = time.time() - eval_network_start
-                if not opponent_results:
-                    print("No earlier checkpoint saved yet; evaluation skipped")
-            else:
-                print(f"\n[4/4] Skipping network evaluation (next after {eval_interval} iterations "
-                      f"since the last one, at iteration {last_eval})")
-            if opponent_results:
-                iteration_games += eval_games
-                print(f"Network evaluation time: {eval_network_time:.1f}s")
-                training_history['eval_iterations'].append(iteration + 1)
-                training_history['eval_results'].append(evaluation_summary(eval_games, config.rules))
-                training_history['win_rates'].append(float(np.mean([game_score(record)
-                                                                    for record in eval_games])))
-                training_history['eval_opponents'].append(opponent_results)
+            # Check if 100% score achieved (win_rate now includes draws as 0.5)
+            # For 100% milestone, we want actual 100% wins (no draws or losses)
+            perfect_score = (random_eval['total_wins'] == random_eval['total_games'])
+            if perfect_score:
+                achieved_100_percent_vs_random = True
+                print("\n" + "=" * 70)
+                print("🎉 MILESTONE: Achieved 100% win rate vs random player!")
+                print("No longer evaluating vs random for remaining iterations.")
+                print("=" * 70)
+        elif achieved_100_percent_vs_random:
+            print("\n[3/4] Skipping random evaluation (100% win rate already achieved)")
+            eval_random_time = 0
+        else:
+            print(f"\n[3/4] Skipping random evaluation (every {config.eval_vs_random_frequency} iterations)")
+            eval_random_time = 0
+        
+        # 4. Evaluate against earlier networks. The gap between evaluations grows in proportion
+        # to the iteration (the Elo grows roughly like its logarithm), but is at least
+        # eval_frequency. Without saved earlier checkpoints there is nothing to play against.
+        last_eval = (training_history['eval_iterations'] or [0])[-1]
+        eval_interval = max(config.eval_frequency,
+                            int(config.eval_interval_growth * (iteration + 1)))
+        opponent_results, eval_network_time = [], 0
+        if iteration + 1 - last_eval >= eval_interval:
+            print("\n[4/4] Evaluating against earlier networks...")
+            eval_network_start = time.time()
+            opponent_results, eval_games = evaluate_vs_earlier(network, iteration + 1, config)
+            eval_network_time = time.time() - eval_network_start
+            if not opponent_results:
+                print("No earlier checkpoint saved yet; evaluation skipped")
+        else:
+            print(f"\n[4/4] Skipping network evaluation (next after {eval_interval} iterations "
+                  f"since the last one, at iteration {last_eval})")
+        if opponent_results:
+            iteration_games += eval_games
+            print(f"Network evaluation time: {eval_network_time:.1f}s")
+            training_history['eval_iterations'].append(iteration + 1)
+            training_history['eval_results'].append(evaluation_summary(eval_games, config.rules))
+            training_history['win_rates'].append(float(np.mean([game_score(record)
+                                                                for record in eval_games])))
+            training_history['eval_opponents'].append(opponent_results)
 
-                # Refit the ELO curve to all evaluations against earlier networks (older histories
-                # also hold evaluations without opponents)
-                all_evaluations = list(zip(training_history['eval_iterations'],
-                                           training_history['eval_opponents']))
-                evaluations = [(i, opponents) for i, opponents in all_evaluations if opponents]
-                elo = fit_elo_curve(evaluations)
-                training_history['elo'] = [elo.get(i) if opponents else None
-                                           for i, opponents in all_evaluations]
-                best_iteration = max((i for i, _ in evaluations), key=elo.get)
-                print(f"ELO (fitted to all evaluations): {elo[iteration + 1]:+.0f}; "
-                      f"strongest network: iteration {best_iteration} ({elo[best_iteration]:+.0f})")
+            # Refit the ELO curve to all evaluations against earlier networks (older histories
+            # also hold evaluations without opponents)
+            all_evaluations = list(zip(training_history['eval_iterations'],
+                                       training_history['eval_opponents']))
+            evaluations = [(i, opponents) for i, opponents in all_evaluations if opponents]
+            elo = fit_elo_curve(evaluations)
+            training_history['elo'] = [elo.get(i) if opponents else None
+                                       for i, opponents in all_evaluations]
+            best_iteration = max((i for i, _ in evaluations), key=elo.get)
+            print(f"ELO (fitted to all evaluations): {elo[iteration + 1]:+.0f}; "
+                  f"strongest network: iteration {best_iteration} ({elo[best_iteration]:+.0f})")
 
-                # best_model.pth is the network with the highest fitted ELO
-                best_path = os.path.join(config.checkpoint_dir,
-                                         f"checkpoint_iter_{best_iteration}.pth")
-                if best_iteration == iteration + 1:
-                    save_checkpoint(network, optimizer, iteration + 1, config, training_history,
-                                    "best_model.pth")
-                elif os.path.exists(best_path):
-                    shutil.copyfile(best_path,
-                                    os.path.join(config.checkpoint_dir, "best_model.pth"))
+            # best_model.pth is the network with the highest fitted ELO
+            best_path = os.path.join(config.checkpoint_dir,
+                                     f"checkpoint_iter_{best_iteration}.pth")
+            if best_iteration == iteration + 1:
+                save_checkpoint(network, optimizer, iteration + 1, config, training_history,
+                                "best_model.pth")
+            elif os.path.exists(best_path):
+                shutil.copyfile(best_path,
+                                os.path.join(config.checkpoint_dir, "best_model.pth"))
 
-            # Calculate total iteration time
-            iter_time = time.time() - iter_start_time
+        # Calculate total iteration time
+        iter_time = time.time() - iter_start_time
 
-            # Record this iteration in all per-iteration lists of the training history
-            training_history['iterations'].append(iteration + 1)
-            for key, value in losses.items():
-                training_history[key].append(value)
-            training_history['learning_rate'].append(current_lr)
-            training_history['buffer_size'].append(len(replay_buffer))
-            training_history['loss_boosts'].append([attacker_boost, defender_boost])
-            if attacker_sims is None:  # fixed simulation counts
-                attacker_sims, defender_sims = config.num_mcts_sims_attacker, config.num_mcts_sims_defender
-            for key, value in [('attacker_wins', attacker_game_wins), ('defender_wins', defender_game_wins),
-                               ('draws', draws), ('avg_game_length', avg_game_length),
-                               ('endings', selfplay_endings), ('positions', len(new_positions[0])),
-                               ('simulations', [attacker_sims, defender_sims]),
-                               ('unique_states', selfplay_stats['unique_states'])]:
-                selfplay_results[key].append(value)
-            for key, value in [('selfplay_time', selfplay_time), ('training_time', training_time),
-                               ('random_eval_time', eval_random_time),
-                               ('network_eval_time', eval_network_time), ('total_time', iter_time),
-                               ('mcts', selfplay_stats['mcts_timing'])]:
-                timing[key].append(value)
+        # Record this iteration in all per-iteration lists of the training history
+        training_history['iterations'].append(iteration + 1)
+        for key, value in losses.items():
+            training_history[key].append(value)
+        training_history['learning_rate'].append(current_lr)
+        training_history['buffer_size'].append(len(replay_buffer))
+        training_history['loss_boosts'].append([attacker_boost, defender_boost])
+        if attacker_sims is None:  # fixed simulation counts
+            attacker_sims, defender_sims = config.num_mcts_sims_attacker, config.num_mcts_sims_defender
+        for key, value in [('attacker_wins', attacker_game_wins), ('defender_wins', defender_game_wins),
+                           ('draws', draws), ('avg_game_length', avg_game_length),
+                           ('endings', selfplay_endings), ('positions', len(new_positions[0])),
+                           ('simulations', [attacker_sims, defender_sims]),
+                           ('unique_states', selfplay_stats['unique_states'])]:
+            selfplay_results[key].append(value)
+        for key, value in [('selfplay_time', selfplay_time), ('training_time', training_time),
+                           ('random_eval_time', eval_random_time),
+                           ('network_eval_time', eval_network_time), ('total_time', iter_time),
+                           ('mcts', selfplay_stats['mcts_timing'])]:
+            timing[key].append(value)
 
-            # 5. Save checkpoint (only the current network, not best), after all records of this
-            # iteration, since a resume continues from the training history stored in it
-            if (iteration + 1) % config.save_frequency == 0:
-                save_checkpoint(network, optimizer, iteration + 1, config,
-                              training_history, f"checkpoint_iter_{iteration + 1}.pth")
+        # 5. Save checkpoint (only the current network, not best), after all records of this
+        # iteration, since a resume continues from the training history stored in it
+        if (iteration + 1) % config.save_frequency == 0:
+            save_checkpoint(network, optimizer, iteration + 1, config,
+                          training_history, f"checkpoint_iter_{iteration + 1}.pth")
 
-            # 6. Save training history (via a temporary file, as in save_checkpoint)
-            history_path = os.path.join(config.checkpoint_dir, "training_history.json")
-            os.makedirs(config.checkpoint_dir, exist_ok=True)
-            with open(history_path + '.tmp', 'w') as f:
-                json.dump(training_history, f, indent=2)
-            os.replace(history_path + '.tmp', history_path)
+        # 6. Save training history (via a temporary file, as in save_checkpoint)
+        history_path = os.path.join(config.checkpoint_dir, "training_history.json")
+        os.makedirs(config.checkpoint_dir, exist_ok=True)
+        with open(history_path + '.tmp', 'w') as f:
+            json.dump(training_history, f, indent=2)
+        os.replace(history_path + '.tmp', history_path)
 
-            # 7. Append this iteration's games (self-play and evaluation) to games.jsonl, one JSON
-            # object per line (see game_record). A resumed run appends the repeated iterations
-            # again.
-            with open(os.path.join(config.checkpoint_dir, "games.jsonl"), 'a') as f:
-                for record in iteration_games:
-                    f.write(json.dumps({'iteration': iteration + 1, **record}) + '\n')
+        # 7. Append this iteration's games (self-play and evaluation) to games.jsonl, one JSON
+        # object per line (see game_record). A resumed run appends the repeated iterations
+        # again.
+        with open(os.path.join(config.checkpoint_dir, "games.jsonl"), 'a') as f:
+            for record in iteration_games:
+                f.write(json.dumps({'iteration': iteration + 1, **record}) + '\n')
 
-            # Print timing summary
-            print("\n" + "-" * 70)
-            print("Timing Summary:")
-            print(f"  Self-play:          {selfplay_time:6.1f}s  ({100*selfplay_time/iter_time:.1f}%)")
-            if training_time > 0:
-                print(f"  Training:           {training_time:6.1f}s  ({100*training_time/iter_time:.1f}%)")
-            if eval_random_time > 0:
-                print(f"  Random evaluation:  {eval_random_time:6.1f}s  ({100*eval_random_time/iter_time:.1f}%)")
-            if eval_network_time > 0:
-                print(f"  Network evaluation: {eval_network_time:6.1f}s  ({100*eval_network_time/iter_time:.1f}%)")
-            print(f"  Total:              {iter_time:6.1f}s")
-            
-            # Print ELO summary
-            fitted = [(i, value) for i, value in zip(training_history['eval_iterations'],
-                                                     training_history['elo']) if value is not None]
-            if len(training_history['vs_random_elo']) > 0 or fitted:
-                print("\nELO Summary:")
-                if len(training_history['vs_random_elo']) > 0:
-                    latest_random_elo = training_history['vs_random_elo'][-1]
-                    print(f"  Current network vs Random: {latest_random_elo:+.0f} ELO")
-                if fitted:
-                    print(f"  Iteration {fitted[-1][0]}: {fitted[-1][1]:+.0f} ELO (fitted to "
-                          f"{len(fitted)} evaluations against earlier networks)")
-            print("-" * 70)
-    
-    finally:
-        # Clean up worker pool
-        if worker_pool is not None:
-            print("\nClosing worker pool...")
-            worker_pool.close()
-            worker_pool.join()
+        # Print timing summary
+        print("\n" + "-" * 70)
+        print("Timing Summary:")
+        print(f"  Self-play:          {selfplay_time:6.1f}s  ({100*selfplay_time/iter_time:.1f}%)")
+        if training_time > 0:
+            print(f"  Training:           {training_time:6.1f}s  ({100*training_time/iter_time:.1f}%)")
+        if eval_random_time > 0:
+            print(f"  Random evaluation:  {eval_random_time:6.1f}s  ({100*eval_random_time/iter_time:.1f}%)")
+        if eval_network_time > 0:
+            print(f"  Network evaluation: {eval_network_time:6.1f}s  ({100*eval_network_time/iter_time:.1f}%)")
+        print(f"  Total:              {iter_time:6.1f}s")
+        
+        # Print ELO summary
+        fitted = [(i, value) for i, value in zip(training_history['eval_iterations'],
+                                                 training_history['elo']) if value is not None]
+        if len(training_history['vs_random_elo']) > 0 or fitted:
+            print("\nELO Summary:")
+            if len(training_history['vs_random_elo']) > 0:
+                latest_random_elo = training_history['vs_random_elo'][-1]
+                print(f"  Current network vs Random: {latest_random_elo:+.0f} ELO")
+            if fitted:
+                print(f"  Iteration {fitted[-1][0]}: {fitted[-1][1]:+.0f} ELO (fitted to "
+                      f"{len(fitted)} evaluations against earlier networks)")
+        print("-" * 70)
     
     print("\n" + "=" * 70)
     print("Training complete!")
