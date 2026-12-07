@@ -17,6 +17,10 @@ import math
 from features import FeatureSpec, StateHistory, build_features
 from tafl import Tafl, move_index
 
+# KataGo's forced playouts: with them on, every root child gets at least sqrt(k * P * N) visits
+# (P its prior after root noise, N the root's visits). k = 2 as in KataGo.
+FORCED_PLAYOUTS_K = 2.0
+
 
 class MCTSNode:
     """
@@ -97,7 +101,8 @@ class MCTSNode:
         
         self._is_expanded = True
     
-    def select_child(self, c_puct: float = 1.4, fpu_reduction: float = -0.5) -> Tuple[Tuple, 'MCTSNode']:
+    def select_child(self, c_puct: float = 1.4, fpu_reduction: float = -0.5,
+                     forced_playouts: bool = False) -> Tuple[Tuple, 'MCTSNode']:
         """
         Select best child using PUCT algorithm.
         Lazily initializes child game state on first selection.
@@ -111,7 +116,9 @@ class MCTSNode:
             c_puct: exploration constant
             fpu_reduction: First Play Urgency reduction relative to parent's Q-value (default: -0.5)
                           Negative values make unvisited nodes look worse than parent (pessimistic/conservative)
-        
+            forced_playouts: A child with fewer than sqrt(FORCED_PLAYOUTS_K * prior * N(s)) visits is
+                             chosen before all others (used at the root of self-play searches)
+
         Returns:
             (action, child_node) or (None, None) if no children available
         """
@@ -143,7 +150,11 @@ class MCTSNode:
             u_value = c_puct * child.prior * sqrt_parent_visits / (1 + child.visit_count)
             
             score = q_value + u_value
-            
+            # A child below its forced visits beats every other child; among several of them, the
+            # ordinary score decides
+            if forced_playouts and child.visit_count < math.sqrt(FORCED_PLAYOUTS_K * child.prior * self.visit_count):
+                score += 1e9
+
             if score > best_score:
                 best_score = score
                 best_action = action
@@ -214,7 +225,8 @@ class MCTS:
                  fpu_reduction: float = -0.5,
                  search_discount: float = 1.0, history_length: int = 1,
                  feature_spec: Optional[FeatureSpec] = None,
-                 root_fpu_reduction: Optional[float] = None):
+                 root_fpu_reduction: Optional[float] = None,
+                 forced_playouts: bool = False):
         """
         Initialize MCTS.
         
@@ -240,6 +252,10 @@ class MCTS:
             root_fpu_reduction: The FPU reduction at the root only (None: fpu_reduction). With root
                                 noise, a milder value at the root keeps the noise-favoured moves
                                 visited while the tree below searches deeper.
+            forced_playouts: KataGo's forced playouts and policy target pruning (self-play only):
+                             every root child gets at least sqrt(2 * prior * N) visits, and the
+                             returned visit shares leave out the forced visits that did not prove
+                             the move good (see _pruned_visit_distribution).
         """
         self.network = network
         # Inference needs the BatchNorm running statistics; in training mode every search would use
@@ -253,6 +269,7 @@ class MCTS:
         self.add_dirichlet_noise = add_dirichlet_noise
         self.fpu_reduction = fpu_reduction
         self.root_fpu_reduction = fpu_reduction if root_fpu_reduction is None else root_fpu_reduction
+        self.forced_playouts = forced_playouts
         self.search_discount = search_discount
         if feature_spec is None:
             feature_spec = FeatureSpec(history_length=history_length)
@@ -354,7 +371,8 @@ class MCTS:
             t0 = time.perf_counter()
             while not node.is_leaf() and not node.is_terminal():
                 fpu_reduction = self.root_fpu_reduction if node is root else self.fpu_reduction
-                action, node = node.select_child(self.c_puct, fpu_reduction)
+                action, node = node.select_child(self.c_puct, fpu_reduction,
+                                                 forced_playouts=self.forced_playouts and node is root)
                 search_path.append(node)
 
                 # Update history with the new state after the action
@@ -400,7 +418,37 @@ class MCTS:
                 value = -value * self.search_discount  # Flip value for opponent and apply discount
             self.timing_stats['backup'] += time.perf_counter() - t0
 
+        if self.forced_playouts and root.visit_count > 1:  # after one simulation no child has visits
+            return self._pruned_visit_distribution(root)
         return root.get_visit_distribution()
+
+    def _pruned_visit_distribution(self, root: MCTSNode) -> Dict[Tuple, float]:
+        """
+        KataGo's policy target pruning: the root's visit shares without the forced visits that did
+        not prove their move good. Every child except the most visited one loses up to its forced
+        visits, sqrt(FORCED_PLAYOUTS_K * prior * N), as long as its PUCT score with fewer visits stays
+        at or below the most visited child's. A child left with one visit or fewer is dropped.
+        """
+        sqrt_n = math.sqrt(root.visit_count)
+        best = max(root.children.values(), key=lambda child: child.visit_count)
+        best_score = -best.mean_value + self.c_puct * best.prior * sqrt_n / (1 + best.visit_count)
+        visits = {}
+        for action, child in root.children.items():
+            n = child.visit_count
+            if child is not best and n > 0:
+                forced = math.sqrt(FORCED_PLAYOUTS_K * child.prior * root.visit_count)
+                # The child's score with n' visits is q + c * P * sqrt(N) / (1 + n'), with q its value
+                # for the player at the root. It stays <= best_score down to
+                # n' = c * P * sqrt(N) / (best_score - q) - 1; if q alone exceeds best_score, no
+                # visit can be removed.
+                gap = best_score + child.mean_value  # best_score - q
+                fewest = self.c_puct * child.prior * sqrt_n / gap - 1 if gap > 0 else n
+                n = min(n, max(n - forced, fewest))
+                if n <= 1:
+                    n = 0
+            visits[action] = n
+        total = sum(visits.values())
+        return {action: n / total for action, n in visits.items()}
     
     def _evaluate(self, game: Tafl, legal_moves: List[Tuple],
                   state_history: Optional[StateHistory] = None) -> Tuple[np.ndarray, float]:

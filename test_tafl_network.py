@@ -426,6 +426,18 @@ def test_training_end_to_end():
                     zip(history["eval_iterations"], history["eval_opponents"])] == [True] * 3
             assert all(np.isfinite(history["elo"]))
             assert os.path.exists(os.path.join(tmp, "best_model.pth"))
+            # max_hours counts the hours of the whole run, resumed ones included: with a limit the
+            # first six iterations already passed, the run stops after one more iteration, and the
+            # final checkpoint says so. lr_step_hours counts the same hours: that iteration starts
+            # after the step point, so it uses the second learning rate.
+            history = train(apply_overrides(config, [
+                "self_play.num_iterations=10", "self_play.max_hours=1e-9", "training.use_stepping_lr=true",
+                "training.lr_step_hours=[1e-9]", "training.lr_step_values=[0.001,0.0001]"]),
+                resume_from=os.path.join(tmp, "checkpoint_iter_6.pth"))[1]
+            assert len(history["iterations"]) == 7, history["iterations"]
+            assert history["learning_rate"][-1] == 0.0001, history["learning_rate"][-1]
+            final = torch.load(os.path.join(tmp, "final_model.pth"), weights_only=False)
+            assert final["iteration"] == 7
     finally:
         torch.compile = original_compile
     print("  end-to-end: self-play, training, evaluation against earlier networks, checkpoint, "

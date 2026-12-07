@@ -41,6 +41,7 @@ class TrainingConfig:
 
     # Self-play
     num_iterations = 100              # Number of training iterations
+    max_hours = None                  # Stop after the iteration that reaches this many hours (summed iteration times); None = no limit
     num_games_per_iteration = 100     # Self-play games per iteration
     num_mcts_sims_attacker = 100      # MCTS simulations for attacker in self-play
     num_mcts_sims_defender = 100      # MCTS simulations for defender in self-play
@@ -60,6 +61,7 @@ class TrainingConfig:
     temperature_decay_moves = 30      # Number of moves for linear decay (for "decay" mode)
     temperature_floor = 0.0           # Lowest self-play temperature, also after the schedule above ends
     add_dirichlet_noise = True        # Add Dirichlet noise to root for exploration
+    forced_playouts = False           # KataGo's forced playouts and policy target pruning, in the searches with root noise
     dirichlet_alpha = 0.3             # Concentration parameter (lower = more concentrated)
     dirichlet_epsilon = 0.25          # Weight of noise (0.25 = 25% noise, 75% network priors)
     use_random_opening_moves = False  # In 50% of games, play 1-4 random moves (2-8 ply) before MCTS
@@ -81,9 +83,11 @@ class TrainingConfig:
     lr_floor = 1e-6                   # Minimum learning rate
     use_stepping_lr = False           # If True, use the stepping schedule instead of exponential decay
     lr_step_iterations = []           # Iterations at which to step LR (e.g., [50, 100, 150])
+    lr_step_hours = []                # Training hours (summed iteration times) at which to step LR; used instead of lr_step_iterations if given
     lr_step_values = []               # LR values for each step (len(lr_step_iterations) + 1 of them)
     weight_decay = 1e-4               # L2 regularization
     value_loss_weight = 10.0          # Weight for value loss (policy loss weight is always 1.0)
+    search_value_weight = 0.0         # Value target = (1 - w) * game result + w * search value of the position (most visited move's value)
     ending_loss_weight = 0.5          # Weight for the loss of the ending output (how the game ends)
     moves_left_loss_weight = 1.0      # Weight for the loss of the moves-left output
     use_dynamic_boosting = True       # Scale losses by the smoothed win rates of the two sides
@@ -168,18 +172,19 @@ class TrainingConfig:
 # The JSON sections and the TrainingConfig attributes in each
 SECTIONS: Dict[str, List[str]] = {
     "game": ["ruleset", "max_game_length"],
-    "self_play": ["num_iterations", "num_games_per_iteration", "num_mcts_sims_attacker",
+    "self_play": ["num_iterations", "max_hours", "num_games_per_iteration", "num_mcts_sims_attacker",
                   "num_mcts_sims_defender", "full_search_share", "cheap_search_sims",
                   "old_opponent_share", "old_opponent_window", "c_puct",
                   "fpu_reduction", "root_fpu_reduction", "reuse_tree", "win_in_one_shortcut",
                   "search_discount", "temperature",
                   "temperature_mode", "temperature_threshold", "temperature_decay_moves",
-                  "temperature_floor", "add_dirichlet_noise", "dirichlet_alpha", "dirichlet_epsilon", "use_random_opening_moves",
+                  "temperature_floor", "add_dirichlet_noise", "dirichlet_alpha", "dirichlet_epsilon",
+                  "forced_playouts", "use_random_opening_moves",
                   "use_dynamic_sim_balancing", "dynamic_sim_adjustment_rate", "dynamic_sim_min_win_rate",
                   "reward_discount", "track_unique_states"],
     "training": ["batch_size", "num_epochs", "batches_per_epoch", "learning_rate", "lr_decay", "lr_floor",
-                 "use_stepping_lr", "lr_step_iterations", "lr_step_values", "weight_decay",
-                 "value_loss_weight", "ending_loss_weight", "moves_left_loss_weight",
+                 "use_stepping_lr", "lr_step_iterations", "lr_step_hours", "lr_step_values", "weight_decay",
+                 "value_loss_weight", "search_value_weight", "ending_loss_weight", "moves_left_loss_weight",
                  "use_dynamic_boosting", "dynamic_boost_alpha", "dynamic_boost_min",
                  "dynamic_boost_max", "attacker_win_loss_boost", "ending_boost",
                  "ending_boost_until", "draw_penalty_attacker",

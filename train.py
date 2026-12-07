@@ -535,7 +535,8 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                                 track_unique_states=False, use_random_opening_moves=False, max_game_length=500,
                                 search_discount=1.0, full_search_share=1.0, cheap_search_sims=60,
                                 temperature_floor=0.0, root_fpu_reduction=None, reuse_tree=False,
-                                opponent=None, network_side=0, win_in_one_shortcut=True):
+                                opponent=None, network_side=0, win_in_one_shortcut=True,
+                                forced_playouts=False):
     """
     Worker function for parallel self-play game generation.
     Must be at module level for multiprocessing. Imports torch inside to avoid pickling issues.
@@ -575,6 +576,8 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                       1 defender)
         win_in_one_shortcut: Play a move that wins at once without a search, and store it as the
                              whole policy with value +1
+        forced_playouts: Forced playouts and policy target pruning, in the searches that get root
+                         noise (full searches of the network of network_path)
 
     Returns:
         dict with game data and MCTS timing information, or None if _stop_self_play was set
@@ -620,6 +623,7 @@ def _play_self_play_game_worker(network_path, network_config, rules,
         players = []
         plies = []  # the ply number of each stored position (for the moves-left target)
         mate_in_1_flags = []  # Track which positions had mate-in-1
+        search_values = []  # the search's value of each stored position, for the player to move
         move_count = 0
         
         # State hash tracking (only if enabled)
@@ -723,6 +727,7 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                 full_sims = num_sims_attacker if current_player == 0 else num_sims_defender
                 mcts.num_simulations = full_sims if full_search else cheap_search_sims
                 mcts.add_dirichlet_noise = add_dirichlet_noise and full_search and own_move
+                mcts.forced_playouts = forced_playouts and full_search and own_move
                 # Pass state_history for history planes support
                 visit_probs = mcts.search(game, state_history=state_history,
                                           root=trees[current_player])
@@ -741,7 +746,14 @@ def _play_self_play_game_worker(network_path, network_config, rules,
                 players.append(current_player)
                 plies.append(move_count)
                 mate_in_1_flags.append(mate_in_1_move is not None)  # Mark if this was a mate-in-1 position
-            
+                # The value of the most visited move, not the root's average, which also holds the
+                # visits that root noise and forced playouts send to bad moves
+                if mate_in_1_move is not None:
+                    search_values.append(1.0)
+                else:
+                    best = max(mcts.root.children.values(), key=lambda child: child.visit_count)
+                    search_values.append(-best.mean_value)  # mean_value is seen from the child's player
+
             # Track state hash if enabled (for diversity analysis)
             if track_unique_states:
                 # Create efficient hash of the board state (first 3 planes: pieces only)
@@ -837,6 +849,7 @@ def _play_self_play_game_worker(network_path, network_config, rules,
             'players': players_clean,
             'plies': plies_clean,
             'mate_in_1_flags': mate_in_1_flags_clean,
+            'search_values': [float(v) for v in search_values],
             'num_moves': num_moves,
             'record': record,  # for the ending statistics and games.jsonl
             'timing': combined_timing
@@ -941,7 +954,7 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig,
                         config.use_random_opening_moves, config.max_game_length, config.search_discount,
                         config.full_search_share, config.cheap_search_sims, config.temperature_floor,
                         config.root_fpu_reduction, config.reuse_tree, game_opponents[game_idx],
-                        game_idx % 2, config.win_in_one_shortcut)
+                        game_idx % 2, config.win_in_one_shortcut, config.forced_playouts)
                        for game_idx in range(num_tasks)]
 
         # Play games in parallel. Each worker takes the next game when it finishes one, and once
@@ -1042,6 +1055,8 @@ def generate_self_play_data(agent: Agent, config: TrainingConfig,
                 value = -1.0 * discount_factors[i]
             else:
                 value = 0.0  # Shouldn't happen
+            # Bootstrapped value target: blend in the search's value of the position
+            value = (1 - config.search_value_weight) * value + config.search_value_weight * game_data['search_values'][i]
 
             position_states.append(state)
             position_policies.append(policy)
@@ -1968,7 +1983,10 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     print(f"Learning rate: {config.learning_rate}")
     if config.use_stepping_lr:
         print(f"Using stepping LR schedule:")
-        print(f"  Step iterations: {config.lr_step_iterations}")
+        if config.lr_step_hours:
+            print(f"  Step hours: {config.lr_step_hours}")
+        else:
+            print(f"  Step iterations: {config.lr_step_iterations}")
         print(f"  LR values: {config.lr_step_values}")
     else:
         print(f"LR decay per iteration: {config.lr_decay}")
@@ -1991,39 +2009,27 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     
     # Calculate training data statistics
     print("\n--- Training Data Usage ---")
-    # Estimate moves generated per iteration (rough average: ~50 moves per game)
+    # Estimate the positions stored per iteration (rough average: ~50 moves per game). Only full
+    # searches are stored, and in games against an earlier network only the moves of the newest one.
     avg_moves_per_game = 50
-    if config.use_data_augmentation:
-        moves_generated_per_iter = config.num_games_per_iteration * avg_moves_per_game * 8  # 8x from symmetries
-    else:
-        moves_generated_per_iter = config.num_games_per_iteration * avg_moves_per_game
-    
-    # Calculate training samples used per iteration
-    samples_per_epoch = config.batch_size * config.batches_per_epoch
-    total_training_samples = samples_per_epoch * config.num_epochs
-    
-    print(f"New positions generated per iteration: ~{moves_generated_per_iter:,}")
-    print(f"  ({config.num_games_per_iteration} games × ~{avg_moves_per_game} moves" + 
-          (f" × 8 augmentations)" if config.use_data_augmentation else ")"))
-    print(f"Positions used in training per iteration: {total_training_samples:,}")
-    print(f"  ({config.batches_per_epoch} batches × {config.batch_size} samples × {config.num_epochs} epochs)")
-    
-    training_usage_ratio = total_training_samples / moves_generated_per_iter
-    print(f"Training usage ratio: {training_usage_ratio:.2f}x")
-    if training_usage_ratio > 1:
-        print(f"  → Each new position trained on ~{training_usage_ratio:.1f} times on average")
-    else:
-        print(f"  → Only ~{training_usage_ratio*100:.0f}% of new positions used in training")
-    
+    stored_share = config.full_search_share * (1 - config.old_opponent_share / 2)
+    positions_per_iter = round(config.num_games_per_iteration * avg_moves_per_game * stored_share)
+    # Every drawn position gets one random symmetry, so the passes count positions, not samples
+    total_training_samples = config.batch_size * config.batches_per_epoch * config.num_epochs
+    print(f"New positions stored per iteration: ~{positions_per_iter:,}")
+    print(f"  ({config.num_games_per_iteration} games × ~{avg_moves_per_game} moves"
+          + (f" × {stored_share:.2f} stored)" if stored_share < 1 else ")"))
+    print(f"Positions drawn for training per iteration: {total_training_samples:,}")
+    print(f"  ({config.batches_per_epoch} batches × {config.batch_size} × {config.num_epochs} epochs)")
+    print(f"  → each new position is drawn ~{total_training_samples / positions_per_iter:.1f} times")
+
     # Replay buffer
     print("\n--- Replay Buffer ---")
     print(f"Max size: {config.replay_buffer_size:,} samples")
     print(f"Min size for training: {config.min_buffer_size:,} samples")
     print(f"Data augmentation: {'Enabled (8x symmetries)' if config.use_data_augmentation else 'Disabled'}")
-    if config.use_data_augmentation:
-        samples_per_iter = config.num_games_per_iteration * 50 * 8  # rough estimate
-        print(f"Estimated samples/iteration: ~{samples_per_iter:,} ({config.num_games_per_iteration} games × ~50 moves × 8 augmentations)")
-        print(f"Buffer turnover: ~{samples_per_iter/config.replay_buffer_size:.1f}x per iteration")
+    samples_per_iter = positions_per_iter * (8 if config.use_data_augmentation else 1)
+    print(f"Buffer holds ~{config.replay_buffer_size / samples_per_iter:.0f} iterations")
     
     # Draw handling
     print("\n--- Draw Penalties ---")
@@ -2072,17 +2078,13 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
     
     # Learning rate scheduler
     if config.use_stepping_lr:
-        # Validate stepping LR configuration
-        if len(config.lr_step_values) != len(config.lr_step_iterations) + 1:
-            raise ValueError(
-                f"lr_step_values must have exactly len(lr_step_iterations) + 1 elements. "
-                f"Got {len(config.lr_step_values)} values for {len(config.lr_step_iterations)} step points."
-            )
+        # The steps are in hours if lr_step_hours is given, else in iterations
+        steps = config.lr_step_hours or config.lr_step_iterations
+        if len(config.lr_step_values) != len(steps) + 1:
+            raise ValueError(f"lr_step_values must have one element more than the step points: got "
+                             f"{len(config.lr_step_values)} values for {len(steps)} step points.")
         # The LR is set at the start of each training step in the loop below (no scheduler)
         scheduler = None
-        print(f"Using stepping LR schedule:")
-        print(f"  Step iterations: {config.lr_step_iterations}")
-        print(f"  LR values: {config.lr_step_values}")
     else:
         scheduler = optim.lr_scheduler.ExponentialLR(optimizer, gamma=config.lr_decay)
     
@@ -2360,9 +2362,15 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
         # 2. Train network
         if len(replay_buffer) >= config.min_buffer_size:
             if config.use_stepping_lr:
-                # LR for this iteration: lr_step_values[k], with k the number of step iterations already
-                # completed. A step at 100 applies from iteration 101 on (as printed, counting from 1).
-                step_idx = sum(iteration >= step_iter for step_iter in config.lr_step_iterations)
+                # LR for this iteration: lr_step_values[k], with k the number of step points passed.
+                # In iterations, a step at 100 applies from iteration 101 on (as printed, counting from
+                # 1). In hours, a step applies from the first iteration that starts after that many
+                # hours of training (summed iteration times, as for max_hours).
+                if config.lr_step_hours:
+                    hours = sum(timing['total_time']) / 3600
+                    step_idx = sum(hours >= step_hours for step_hours in config.lr_step_hours)
+                else:
+                    step_idx = sum(iteration >= step_iter for step_iter in config.lr_step_iterations)
                 for param_group in optimizer.param_groups:
                     param_group['lr'] = config.lr_step_values[step_idx]
 
@@ -2557,13 +2565,20 @@ def train(config: TrainingConfig, resume_from: str = None, load_weights_from: st
                 print(f"  Iteration {fitted[-1][0]}: {fitted[-1][1]:+.0f} ELO (fitted to "
                       f"{len(fitted)} evaluations against earlier networks)")
         print("-" * 70)
-    
+
+        # Stop after the iteration that reaches max_hours. The hours are the summed iteration times
+        # of the training history, so a resumed run continues the count.
+        hours = sum(timing['total_time']) / 3600
+        if config.max_hours is not None and hours >= config.max_hours:
+            print(f"\nStopping after {hours:.2f} hours of training (max_hours {config.max_hours})")
+            break
+
     print("\n" + "=" * 70)
     print("Training complete!")
     print("=" * 70)
     
     # Final save. best_model.pth is not saved again here: it is updated at each evaluation.
-    save_checkpoint(network, optimizer, config.num_iterations, config,
+    save_checkpoint(network, optimizer, len(training_history['iterations']), config,
                    training_history, "final_model.pth")
 
     return network, training_history

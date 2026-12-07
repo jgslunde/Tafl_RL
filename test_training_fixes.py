@@ -24,10 +24,14 @@ Tests for the training-pipeline fixes:
 19. Checkpoints are written atomically, hold all settings and return their training history.
 20. The GUI takes the rule set, search settings and move limit from a checkpoint.
 21. Self-play plays a winning move without a search only with win_in_one_shortcut.
+22. Forced playouts force root visits; policy target pruning removes forced visits that did not
+    prove their move good.
+23. search_value_weight blends the search value of each position into its value target.
 
 Run with: python test_training_fixes.py (exit code 1 if a test fails)
 """
 
+import math
 import os
 import signal
 import sys
@@ -196,9 +200,9 @@ def test_root_fpu_reduction():
     used = []  # (is the root, FPU reduction) of every selection step
     original_select = MCTSNode.select_child
 
-    def recording_select(self, c_puct, fpu_reduction):
+    def recording_select(self, c_puct, fpu_reduction, **kwargs):
         used.append((self.parent is None, fpu_reduction))
-        return original_select(self, c_puct, fpu_reduction)
+        return original_select(self, c_puct, fpu_reduction, **kwargs)
 
     MCTSNode.select_child = recording_select
     try:
@@ -212,6 +216,58 @@ def test_root_fpu_reduction():
     finally:
         MCTSNode.select_child = original_select
     print("  FPU: root_fpu_reduction at the root, fpu_reduction below")
+    return True
+
+
+def test_forced_playouts():
+    """Forced playouts: a root child below sqrt(2 * prior * N) visits is chosen before a better
+    one. Pruning removes a child that only had its forced visits, and takes at most the forced
+    visits from a good child. In a real search every root child reaches its forced visits."""
+    game = Tafl("brandubh_2")
+    n_moves = len(game.get_legal_moves())
+
+    def root_with(priors, stats):
+        """A root with the given priors and (visits, value for the player at the root) per child."""
+        root = MCTSNode(game.clone())
+        root.expand(np.array(priors))
+        children = list(root.children.values())
+        for child, (visits, q) in zip(children, stats):
+            child.visit_count, child.mean_value = visits, -q  # mean_value is seen from the child
+        root.visit_count = 1 + sum(child.visit_count for child in children)
+        return root, children
+
+    # Selection: child 0 is clearly best; child 1 has 2 visits, below its forced sqrt(2 P N) >= 2.2
+    root, children = root_with(np.ones(n_moves), [(50, 0.5), (2, -0.5)] + [(3, -0.5)] * (n_moves - 2))
+    root.visit_count = 100
+    assert root.select_child(1.5, 0.0)[1] is children[0]
+    assert root.select_child(1.5, 0.0, forced_playouts=True)[1] is children[1]
+
+    # Pruning: child 0 is the most visited; child 1 (4 visits, a bad value) had only its forced
+    # visits and is dropped; child 2 (30 visits, nearly as good as child 0) loses its forced visits
+    priors = [0.3, 0.1, 0.1] + [0.5 / (n_moves - 3)] * (n_moves - 3)
+    root, children = root_with(priors, [(50, 0.5), (4, -0.5), (30, 0.45)])
+    mcts = MCTS(small_network(7), c_puct=1.5, forced_playouts=True)
+    shares = mcts._pruned_visit_distribution(root)
+    moves = list(root.children)
+    # Child 2's score stays below child 0's down to about 9.5 visits, so all its forced visits go
+    kept = 30 - math.sqrt(2 * 0.1 * root.visit_count)
+    assert shares[moves[1]] == 0 and abs(shares[moves[2]] - kept / (50 + kept)) < 1e-9
+    assert abs(sum(shares.values()) - 1) < 1e-9
+
+    # A real search with root noise: every root child gets its forced visits (the floor is checked
+    # against N one simulation earlier, as the floor rises with N)
+    np.random.seed(1)
+    mcts = MCTS(small_network(7), num_simulations=300, add_dirichlet_noise=True, forced_playouts=True)
+    shares = mcts.search(game)
+    n = mcts.root.visit_count
+    assert all(c.visit_count >= math.sqrt(2 * c.prior * (n - 1)) - 1e-9 for c in mcts.root.children.values())
+    # Pruning only removes visits, and never from the most visited child
+    visits = {m: c.visit_count for m, c in mcts.root.children.items()}
+    best = max(visits, key=visits.get)
+    scale = visits[best] / shares[best]  # pruned visits per unit of share
+    assert all(shares[m] * scale <= v + 1e-9 for m, v in visits.items())
+    assert abs(sum(shares.values()) - 1) < 1e-9
+    print("  forced playouts: forced root visits, pruned policy target")
     return True
 
 
@@ -673,6 +729,36 @@ def test_win_in_one_shortcut():
     return True
 
 
+def test_search_value_target():
+    """With search_value_weight w, the value target is (1 - w) * game result + w * the search value
+    of the position, which is the value of its most visited root move."""
+    import train
+    config = TrainingConfig()
+    config.num_games_per_iteration, config.num_workers, config.temp_dir = 1, 1, None
+    config.num_mcts_sims_attacker = config.num_mcts_sims_defender = 20
+    config.max_game_length, config.reward_discount, config.search_value_weight = 300, 1.0, 0.25
+    config.network = NetworkConfig(channels=8, blocks=["res"])
+    games = []  # what the worker returned
+    original_worker = train._play_self_play_game_worker
+
+    def recording_worker(*args):
+        games.append(original_worker(*args))
+        return games[-1]
+
+    train._play_self_play_game_worker = recording_worker
+    try:
+        values = generate_self_play_data(Agent(TaflNet(config.network, 7)), config)[0][2]
+        game = games[0]
+        result = [0.0 if game['winner'] is None else (1.0 if game['winner'] == p else -1.0) for p in game['players']]
+        search = np.array(game['search_values'])
+        assert np.allclose(values, 0.75 * np.array(result) + 0.25 * search)
+        assert np.all(np.abs(search) <= 1) and len(set(np.round(search, 6))) > 1
+    finally:
+        train._play_self_play_game_worker = original_worker
+    print("  value target: blend of the game result and the search value")
+    return True
+
+
 def test_self_play_vs_earlier():
     """Games against earlier networks: the opponents come from the window, the newest network plays
     both sides in turn, only its searches have noise, and only its moves are stored. With
@@ -1009,13 +1095,14 @@ if __name__ == "__main__":
     print("Testing training-pipeline fixes...")
     tests = [test_augmentation_consistent, test_from_game_matches_tracked_history,
              test_evaluate_matches_masked_softmax, test_play_game_uses_rules, test_fpu_uses_parent_value,
-             test_root_fpu_reduction, test_search_reuses_kept_root,
+             test_root_fpu_reduction, test_forced_playouts, test_search_reuses_kept_root,
              test_search_input_matches_training_state, test_single_simulation_policy_is_finite,
              test_temperature_and_time_limit, test_play_game_counts_last_ply_win,
              test_unarmed_king_does_not_capture, test_rollout_value_sign,
              test_load_compatible_keeps_player_plane, test_sim_balancer_band, test_replay_buffer_symmetries,
              test_train_network_small_buffers, test_ending_boost, test_self_play_targets, test_mixed_search_sizes,
-             test_self_play_reuses_tree, test_win_in_one_shortcut, test_self_play_vs_earlier,
+             test_self_play_reuses_tree, test_win_in_one_shortcut, test_search_value_target,
+             test_self_play_vs_earlier,
              test_temperature_floor,
              test_self_play_stops_workers, test_self_play_survives_killed_worker,
              test_low_temperature_and_eval_mode,
