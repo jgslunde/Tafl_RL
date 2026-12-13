@@ -96,22 +96,6 @@ class FeatureSpec:
 # Plane computations
 # ---------------------------------------------------------------------------------------------
 
-def _nearest_piece_to_the_left(boards: np.ndarray) -> np.ndarray:
-    """
-    For every square of each board in `boards` (shape (..., N, N)): the piece code of the nearest
-    occupied square to its left in the same row (EMPTY if there is none). That piece is the only
-    one that can slide onto the square from the left, because every square between them is empty.
-    """
-    n = boards.shape[-1]
-    occupied_column = np.where(boards != EMPTY, np.arange(n), -1)
-    # Column of the last occupied square at or left of each square, then shifted one step right
-    # to give the last occupied square strictly left of it
-    last = np.maximum.accumulate(occupied_column, axis=-1)
-    left = np.concatenate([np.full(boards.shape[:-1] + (1,), -1), last[..., :-1]], axis=-1)
-    pieces = np.take_along_axis(boards, np.maximum(left, 0), axis=-1)
-    return np.where(left >= 0, pieces, EMPTY)
-
-
 def special_squares(game):
     """Boolean (corner, throne) masks of a game; empty when its rules have no such squares."""
     n = game.board.shape[0]
@@ -124,21 +108,26 @@ def special_squares(game):
     return corners, throne
 
 
+# The constant planes of each board: (size, corners, throne) -> read-only array
+_CONSTANT_PLANES = {}
+
+
 def constant_planes(game) -> np.ndarray:
-    """[ones, corners, throne] as float planes."""
-    corners, throne = special_squares(game)
-    return np.stack([np.ones_like(corners), corners, throne]).astype(np.float32)
+    """[ones, corners, throne] as float planes (one read-only array, shared by all positions)."""
+    key = (game.size, tuple(game.corners), game.rules.throne)
+    if key not in _CONSTANT_PLANES:
+        corners, throne = special_squares(game)
+        planes = np.stack([np.ones_like(corners), corners, throne]).astype(np.float32)
+        planes.setflags(write=False)
+        _CONSTANT_PLANES[key] = planes
+    return _CONSTANT_PLANES[key]
 
 
-def _arriving_pieces(board: np.ndarray) -> np.ndarray:
-    """
-    arriving[k] (shape (4, N, N)) = the piece that can slide onto each square from one of the four
-    sides. The left-to-right scan runs on the board seen from each side (one numpy pass for all
-    four), and each result is turned back to the board's orientation.
-    """
-    views = np.stack([board, board[:, ::-1], board.T, board.T[:, ::-1]])
-    nearest = _nearest_piece_to_the_left(views)
-    return np.stack([nearest[0], nearest[1][:, ::-1], nearest[2].T, nearest[3][:, ::-1].T])
+# The bit masks of reach_planes for each board: (size, corners, throne, throne passable) -> masks
+_REACH_MASKS = {}
+# bytes.translate tables that turn one piece code into the character "1" and every other into "0"
+_TO_BITS = {piece: bytes(ord("0") + (code == piece) for code in range(256))
+            for piece in (EMPTY, ATTACKER, DEFENDER, KING)}
 
 
 def reach_planes(game) -> np.ndarray:
@@ -148,21 +137,55 @@ def reach_planes(game) -> np.ndarray:
     king may not land on the throne or a corner, and pass over the empty throne only where the
     rules allow it; the king may land anywhere empty. This equals the moves of Tafl.get_legal_moves.
     """
-    board = game.board
-    empty = board == EMPTY
-    corners, throne = special_squares(game)
-    arriving = _arriving_pieces(board)
-    if game.rules.throne_passable:
-        soldiers_arriving = arriving
-    else:
-        # The empty throne blocks every piece but the king: scan again with a blocker on it
-        # (code 9 is no piece)
-        soldiers_arriving = _arriving_pieces(np.where(throne & empty, 9, board))
-    piece_landable = empty & ~corners & ~throne
-    king_reach = empty & (arriving == KING).any(axis=0)
-    attacker_reach = piece_landable & (soldiers_arriving == ATTACKER).any(axis=0)
-    defender_reach = (piece_landable & (soldiers_arriving == DEFENDER).any(axis=0)) | king_reach
-    return np.stack([attacker_reach, defender_reach, king_reach]).astype(np.float32)
+    # Bitboards, for speed (about 6 us on 7x7, against 30-50 us with numpy arrays): square
+    # r * n + c is bit r * n + c of a Python integer. The attackers, the defenders and the king
+    # sit side by side in one integer, in lanes of `width` bits, so that one shift moves all three.
+    # Above its n * n squares a lane keeps n spare bits, so that a step off the board lands in the
+    # spare bits and not in the next lane; the masks below are zero there and clear such steps.
+    n = game.size
+    key = (n, tuple(game.corners), game.rules.throne, game.rules.throne_passable)
+    if key not in _REACH_MASKS:
+        width = -(-(n * n + n) // 8) * 8  # rounded up to whole bytes
+        corners, throne = special_squares(game)
+        first_column = np.zeros((n, n), dtype=bool)
+        first_column[:, 0] = True
+        bits = lambda mask: sum(1 << i for i, on in enumerate(mask.ravel()) if on)
+        lanes = lambda attackers, defenders, king: attackers | defenders << width | king << 2 * width
+        not_first, not_last = bits(~first_column), bits(~first_column[:, ::-1])
+        never_land = bits(corners | throne)  # for pieces other than the king
+        never_pass = 0 if game.rules.throne_passable else bits(throne)  # the same
+        _REACH_MASKS[key] = (width, lanes(not_first, not_first, not_first),
+                             lanes(not_last, not_last, not_last),
+                             lanes(never_land, never_land, 0), lanes(never_pass, never_pass, 0))
+    width, not_first_column, not_last_column, never_land, never_pass = _REACH_MASKS[key]
+
+    # The board has one byte per square; read backwards, square 0 becomes the lowest bit
+    board = game.board.tobytes()[::-1]
+    bits = lambda piece: int(board.translate(_TO_BITS[piece]), 2)
+    empty = bits(EMPTY)
+    pieces = bits(ATTACKER) | bits(DEFENDER) << width | bits(KING) << 2 * width
+    free = (empty | empty << width | empty << 2 * width) & ~never_pass
+
+    # Slide all pieces one square at a time in each direction until every one is blocked. A step
+    # east from the last column wraps to the first column of the next row, which the mask clears
+    # (and a step west likewise).
+    reach = 0
+    for shift, mask in ((1, free & not_first_column), (n, free)):  # east, south
+        front = pieces
+        while front:
+            front = (front << shift) & mask
+            reach |= front
+    for shift, mask in ((1, free & not_last_column), (n, free)):  # west, north
+        front = pieces
+        while front:
+            front = (front >> shift) & mask
+            reach |= front
+    reach &= ~never_land
+    reach |= (reach >> 2 * width) << width  # the king's moves are defender moves too
+
+    # Back to planes: one character per bit, lowest bit first
+    digits = np.frombuffer(format(reach, f"0{3 * width}b").encode()[::-1], dtype=np.uint8)
+    return (digits.reshape(3, width)[:, :n * n] - ord("0")).reshape(3, n, n).astype(np.float32)
 
 
 def defender_region_plane(game) -> np.ndarray:

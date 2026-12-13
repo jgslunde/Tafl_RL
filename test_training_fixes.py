@@ -1047,6 +1047,30 @@ def test_evaluate_elo_match():
     return True
 
 
+def test_match_games_reseed():
+    """Every match game must start from a fresh random seed. Forked workers share one random state,
+    and without the reseed, games played at the same time with the same networks and colours were
+    exact copies (2 distinct games of 64 in a test match)."""
+    import os
+    import tempfile
+    from convert_to_onnx import export_to_onnx
+    from evaluate_elo import play_single_game
+    network = TaflNet(NetworkConfig(channels=8, blocks=["line"]), 7)
+    path = os.path.join(tempfile.mkdtemp(), "a.onnx")
+    export_to_onnx(network, path, network.board_size, network.input_channels, verbose=False)
+    player = (path, network.feature_spec, 1.0)
+    # Start two games from the same random state: the state after them must differ
+    after = []
+    for _ in range(2):
+        np.random.seed(0)
+        play_single_game(True, RULESETS["brandubh_2_5w"], player, player, num_simulations=4,
+                         c_puct=1.5, max_moves=6)
+        after.append(np.random.random())
+    assert after[0] != after[1], "match games do not reseed: forked workers play identical games"
+    print("  match games: fresh random seed per game")
+    return True
+
+
 def test_evaluate_vs_earlier():
     """The evaluation must draw distinct opponents from the saved checkpoints inside the window,
     give each the same number of games as attackers and as defenders, and run on several workers."""
@@ -1108,7 +1132,8 @@ if __name__ == "__main__":
              test_low_temperature_and_eval_mode,
              test_larger_board_networks, test_legal_move_cache,
              test_checkpoint_save_and_resume_history, test_gui_reads_checkpoint_settings,
-             test_evaluate_elo_match, test_evaluate_vs_earlier, test_fit_elo_curve]
+             test_evaluate_elo_match, test_match_games_reseed, test_evaluate_vs_earlier,
+             test_fit_elo_curve]
     all_passed = True
     for test in tests:
         try:

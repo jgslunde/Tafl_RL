@@ -90,6 +90,11 @@ def play_single_game(agent1_is_attacker: bool, rules, player1: tuple, player2: t
     Returns:
         0 if agent1 wins, 1 if agent2 wins, 2 if draw
     """
+    # A fresh seed from the operating system for every game. Forked workers otherwise share one
+    # random state, and since every game draws about the same number of random numbers (one per
+    # temperature ply), the workers stay in step: games played at the same time with the same
+    # networks and colours would be exact copies.
+    np.random.seed()
     # Each agent builds the input planes its network expects and searches with the discount the
     # network was trained with
     agent1, agent2 = [Agent(OnnxNet(onnx_path), num_simulations=num_simulations, c_puct=c_puct,
